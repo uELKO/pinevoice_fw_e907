@@ -302,7 +302,8 @@ static void mqtt_connection_cb(mqtt_client_t *client, void *arg, mqtt_connection
     mqtt_publish_led_idle_state(led_idle_get_enabled());
     mqtt_publish_volume_state();
     mqtt_publish_auto_vol_state();
-    mqtt_publish_ota_state();
+    /* The OTA state follows from mqtt_client_task(): the discovery messages
+     * above already fill the output buffer. */
 }
 
 static void mqtt_client_task(void *arg)
@@ -380,11 +381,16 @@ static void mqtt_client_task(void *arg)
         }
 
         u8_t connected;
+        bool ota_state_sent = false;
         do {
             aos_msleep(MQTT_RETRY_DELAY_MS);
             LOCK_TCPIP_CORE();
             connected = mqtt_client_is_connected(s_mqtt_client);
             UNLOCK_TCPIP_CORE();
+            if (connected && !ota_state_sent) {
+                mqtt_client_publish_ota_state();
+                ota_state_sent = true;
+            }
             if (connected && pinned == 0 && aos_kv_setint(MQTT_BROKER_KV, (int)peer) == 0) {
                 pinned = (int)peer;
             }
