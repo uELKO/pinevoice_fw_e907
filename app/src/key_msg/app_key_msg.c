@@ -110,6 +110,9 @@ static void key_msg_proc_task(void *arg)
                     break;
                 }
                 LOGD("zz", "center pressedd");
+                if (wyoming_trigger_esphome_listen()) {
+                    break;
+                }
                 int32_t ret = wsat_wake_detection();
 
                 if (!app_network_internet_is_connected() || ret == -WSAT_ERROR_SAT_DISCONNECTED) {

@@ -164,6 +164,7 @@ source_file:
   - app/src/esphome_api/*.c
   - app/src/improv/*.c
   - app/src/mqtt/*.c
+  - app/src/ota/*.c
   # - app/src/bt/*.c
 
 

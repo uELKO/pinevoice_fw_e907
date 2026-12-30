@@ -14,6 +14,7 @@
 #include "../mqtt/http_config.h"
 #include "../mqtt/mqtt_client.h"
 #include "../esphome_api/esphome_mdns.h"
+#include "../ota/ota.h"
 #include <esphome_api/esphome_api.h>
 #include <esphome_api/esphome_proto.h>
 #include "wyoming.h"
@@ -33,12 +34,10 @@ static uint8_t data_ready = 0;
 
 #define TAG "wyoming"
 
-// Safety switch for the real wake-word path (see cmd_esphome_wake_enable
-// below). Defaults to false (Wyoming, unchanged behavior) and is NEVER
-// persisted to KV -- it always resets to Wyoming-only on reboot, so a bad
-// live test of the ESPHome path can't strand daily use in a broken mode; a
-// power cycle alone recovers, no reflash needed.
-static volatile bool s_esphome_wake_enabled = false;
+// Which backend the wake word and center button use. ESPHome is the default
+// since 2026-12-30 (Home Assistant no longer has a Wyoming entry for this
+// device); cmd_esphome_wake_enable can switch to Wyoming until reboot.
+static volatile bool s_esphome_wake_enabled = true;
 static void esphome_wake_trigger(void);
 static void esphome_followup_trigger(const char *conversation_id);
 static void esphome_wake_worker_start(void);
@@ -361,7 +360,8 @@ static int32_t fback_handle_sys_event(enum wsat_sys_event_type type, void* data)
       light_show_state_set(LIGHT_SHOW_READY);
       break;
     case WSAT_SYS_EVENT_SAT_DISCONNECT:
-      light_show_state_set(LIGHT_SHOW_SAT_CONN_PENDING);
+      // HA only probes the Wyoming port; that must not hide a live ESPHome link.
+      light_show_state_set(esphome_api_voice_assistant_subscribed() ? LIGHT_SHOW_READY : LIGHT_SHOW_SAT_CONN_PENDING);
       break;
     case WSAT_SYS_EVENT_WAKE_DETECTION:
       light_show_state_msg_send(LIGHT_SHOW_LISTENING, LIGHT_SHOW_MSG_FLAGS(LIGHT_SHOW_MSG_FLAG_INTERRUPT));
@@ -414,9 +414,14 @@ void wyoming_start(void)
 // command it supports; forward-declared so wyoming_init() (right below) can
 // register it.
 static void va_test_event_cb(uint32_t event_type, const char *name, const char *value);
+static void esphome_subscription_cb(bool subscribed);
+static void esphome_announce_cb(const char *media_id, const char *preannounce_id, bool start_conversation);
 
 void wyoming_init()
 {
+  // Before the mic: its wake callback signals this worker.
+  esphome_wake_worker_start();
+
   aui_mic_register();
 
   utask_t *task_mic = utask_new("task_mic", 10 * 1024, 20, AOS_DEFAULT_APP_PRI);
@@ -461,8 +466,9 @@ void wyoming_init()
     s_esp_dev_info.version = DEFAULT_SOFTWARE_VER;
     esphome_api_set_device_info(&s_esp_dev_info);
     esphome_api_set_voice_assistant_event_callback(va_test_event_cb);
+    esphome_api_set_subscription_callback(esphome_subscription_cb);
+    esphome_api_set_announce_callback(esphome_announce_cb);
     esphome_api_start();
-    esphome_wake_worker_start();
   }
 }
 
@@ -486,6 +492,30 @@ static player_t *s_va_test_player = NULL;
 // Same idempotency purpose as s_wyoming_tts_playing above.
 static volatile bool s_va_tts_playing = false;
 
+// Announcements (assist_satellite.announce / start_conversation) run on their
+// own task: optional pre-announce sound, then the message, then a
+// VoiceAssistantAnnounceFinished so HA's action call returns.
+#define ANNOUNCE_TIMEOUT_MS (180 * 1000)
+static aos_sem_t s_announce_sem;
+static aos_sem_t s_announce_done_sem;
+// busy: from accepting a request until it is answered. announcing: the player
+// currently belongs to the announcement. cancelled: stopped by the user.
+static volatile bool s_announce_busy = false;
+static volatile bool s_announcing = false;
+static volatile bool s_announce_cancelled = false;
+static volatile bool s_announce_ok = false;
+static char s_announce_url[384];
+static char s_announce_pre_url[384];
+static bool s_announce_start_conversation = false;
+
+static void va_announce_part_done(bool ok)
+{
+  if (s_announcing) {
+    s_announce_ok = ok;
+    aos_sem_signal(&s_announce_done_sem);
+  }
+}
+
 static void va_test_player_event(player_t *player, uint8_t type, const void *data, uint32_t len)
 {
   UNUSED(data);
@@ -500,6 +530,7 @@ static void va_test_player_event(player_t *player, uint8_t type, const void *dat
     LOGE(TAG, "esphome_va_test: TTS playback error");
     player_stop(s_va_test_player);
     light_show_state_msg_send(LIGHT_SHOW_READY, NULL);
+    va_announce_part_done(false);
     break;
   case PLAYER_EVENT_FINISH:
     if (!s_va_tts_playing) break;
@@ -514,7 +545,9 @@ static void va_test_player_event(player_t *player, uint8_t type, const void *dat
     // on this turn's INTENT_END): start listening again now, same
     // conversation_id, no wake word needed -- this is the whole point of
     // the ESPHome migration (see TODO.md, Wyoming has no equivalent).
-    if (s_va_continue_conversation) {
+    if (s_announcing) {
+      va_announce_part_done(true);
+    } else if (s_va_continue_conversation) {
       s_va_continue_conversation = false;
       LOGI(TAG, "esphome_va: continue_conversation=1, re-listening (conversation_id=%s)", s_va_conversation_id);
       esphome_followup_trigger(s_va_conversation_id);
@@ -534,6 +567,9 @@ static void va_test_player_event(player_t *player, uint8_t type, const void *dat
 void wyoming_stop_playback(void)
 {
   s_va_continue_conversation = false;
+  if (s_announcing) {
+    s_announce_cancelled = true;
+  }
   if (s_wyoming_tts_playing) {
     s_wyoming_tts_playing = false;
     playback_cleanup();
@@ -542,6 +578,7 @@ void wyoming_stop_playback(void)
     s_va_tts_playing = false;
     player_stop(s_va_test_player);
     light_show_state_msg_send(LIGHT_SHOW_READY, NULL);
+    va_announce_part_done(false);
   }
 }
 
@@ -560,7 +597,79 @@ static void va_test_play_tts(const char *url)
     s_va_test_player = player_new(&ply_cnf);
   }
   LOGI(TAG, "esphome_va_test: playing TTS from %s", url);
-  player_play(s_va_test_player, url, 0);
+  // Set before starting, so an error that arrives without a START event (URL
+  // not reachable) still resets the LED and unblocks an announcement.
+  s_va_tts_playing = true;
+  if (player_play(s_va_test_player, url, 0) != 0 && s_va_tts_playing) {
+    s_va_tts_playing = false;
+    LOGE(TAG, "esphome_va_test: could not start playback");
+    light_show_state_msg_send(LIGHT_SHOW_READY, NULL);
+    va_announce_part_done(false);
+  }
+}
+
+static bool announce_play_part(const char *url)
+{
+  while (aos_sem_wait(&s_announce_done_sem, 0) == 0) { }
+  s_announce_ok = false;
+  light_show_state_msg_send(LIGHT_SHOW_ANSWER, LIGHT_SHOW_MSG_FLAGS(LIGHT_SHOW_MSG_FLAG_INTERRUPT));
+  va_test_play_tts(url);
+  if (aos_sem_wait(&s_announce_done_sem, ANNOUNCE_TIMEOUT_MS) != 0) {
+    LOGE(TAG, "announce: playback timeout");
+    wyoming_stop_playback();
+    return false;
+  }
+  return s_announce_ok;
+}
+
+static void esphome_announce_fn(void *arg)
+{
+  while (1) {
+    aos_sem_wait(&s_announce_sem, AOS_WAIT_FOREVER);
+    if (wyoming_is_playback_active()) {
+      wyoming_stop_playback();
+    }
+    s_announce_cancelled = false;
+    s_announcing = true;
+    if (s_announce_pre_url[0]) {
+      announce_play_part(s_announce_pre_url);
+    }
+    // A missing pre-announce sound is no reason to drop the message, being
+    // stopped by the user is.
+    bool ok = !s_announce_cancelled && announce_play_part(s_announce_url);
+    bool listen = ok && s_announce_start_conversation;
+    s_announcing = false;
+    s_announce_busy = false;
+    esphome_api_send_announce_finished(ok);
+    if (listen) {
+      esphome_followup_trigger("");
+    }
+  }
+}
+
+// Runs on the esphome_api connection task.
+static void esphome_announce_cb(const char *media_id, const char *preannounce_id, bool start_conversation)
+{
+  if (s_announce_busy || media_id[0] == '\0') {
+    LOGW(TAG, "announce: busy or empty, rejecting");
+    esphome_api_send_announce_finished(false);
+    return;
+  }
+  strncpy(s_announce_url, media_id, sizeof(s_announce_url) - 1);
+  strncpy(s_announce_pre_url, preannounce_id, sizeof(s_announce_pre_url) - 1);
+  s_announce_start_conversation = start_conversation;
+  s_announce_busy = true;
+  aos_sem_signal(&s_announce_sem);
+}
+
+// Runs on the esphome_api connection task.
+static void esphome_subscription_cb(bool subscribed)
+{
+  light_show_state_set(subscribed ? LIGHT_SHOW_READY : LIGHT_SHOW_SAT_CONN_PENDING);
+  if (subscribed) {
+    // HA reached us and we can talk back: good enough to keep a new image.
+    ota_confirm();
+  }
 }
 
 // Registered once in wyoming_init() (see below). Runs on the esphome_api
@@ -603,7 +712,7 @@ static void va_test_event_cb(uint32_t event_type, const char *name, const char *
     }
   }
 
-  if (event_type == ESPB_VA_EVENT_TTS_END && strcmp(name, "url") == 0) {
+  if (event_type == ESPB_VA_EVENT_TTS_END && strcmp(name, "url") == 0 && !s_announcing) {
     va_test_play_tts(value);
   }
 }
@@ -685,7 +794,7 @@ static void esphome_run_voice_assistant_session(const char *conversation_id)
 // HA from the console independent of s_esphome_wake_enabled/the real
 // wake-word path.
 void cmd_esphome_va_test(char *wbuf, int wbuf_len, int argc, char **argv) {
-  esphome_run_voice_assistant_session("");
+  esphome_wake_trigger();
 }
 
 void cli_reg_cmd_esphome_va_test(void) {
@@ -708,27 +817,58 @@ static aos_sem_t s_esphome_wake_sem;
 // is in practice.
 static char s_esphome_pending_conversation_id[64] = {0};
 
+// Taken by whoever triggers a turn, released by the worker when it is done.
+static volatile uint32_t s_esphome_session_active = 0;
+
 static void esphome_wake_worker_fn(void *arg)
 {
   while (1) {
     aos_sem_wait(&s_esphome_wake_sem, AOS_WAIT_FOREVER);
+    if (wyoming_is_playback_active()) {
+      // Woken during a reply: stop talking, start listening.
+      wyoming_stop_playback();
+    }
     // Kept from the 2026-09-28 investigation into a ~5s follow-up latency
     // (root cause: esphome_run_voice_assistant_session()'s old flat
     // aos_msleep(15000), see its own comment below) -- still useful as a
     // quick trace of exactly when each turn actually starts.
     LOGI(TAG, "esphome_wake_worker: woke up, running session (conversation_id='%s')", s_esphome_pending_conversation_id);
     esphome_run_voice_assistant_session(s_esphome_pending_conversation_id);
+    s_esphome_session_active = 0;
   }
 }
 
 static void esphome_wake_trigger(void)
 {
+  if (__atomic_exchange_n(&s_esphome_session_active, 1, __ATOMIC_ACQ_REL) != 0) {
+    // Already listening; queueing this would start an unwanted extra turn
+    // right after the current one.
+    LOGD(TAG, "esphome_wake_trigger: session active, ignored");
+    return;
+  }
   s_esphome_pending_conversation_id[0] = '\0';
   aos_sem_signal(&s_esphome_wake_sem);
 }
 
+bool wyoming_trigger_esphome_listen(void)
+{
+  if (!s_esphome_wake_enabled) {
+    return false;
+  }
+  if (!app_network_internet_is_connected()) {
+    local_audio_play("wifi-is-disconnected.opus");
+    light_show_state_msg_send(LIGHT_SHOW_ERROR, LIGHT_SHOW_MSG_FLAGS(LIGHT_SHOW_MSG_FLAG_INTERRUPT));
+    return true;
+  }
+  esphome_wake_trigger();
+  return true;
+}
+
 static void esphome_followup_trigger(const char *conversation_id)
 {
+  if (__atomic_exchange_n(&s_esphome_session_active, 1, __ATOMIC_ACQ_REL) != 0) {
+    return;
+  }
   strncpy(s_esphome_pending_conversation_id, conversation_id, sizeof(s_esphome_pending_conversation_id) - 1);
   s_esphome_pending_conversation_id[sizeof(s_esphome_pending_conversation_id) - 1] = '\0';
   LOGI(TAG, "esphome_followup_trigger: signaling worker");
@@ -753,6 +893,10 @@ static void esphome_wake_worker_start(void)
   // aos_msleep(15000) in esphome_run_voice_assistant_session(), see its
   // comment) -- this bump alone didn't fix it, but is still worth keeping.
   aos_task_new_ext(&task_handle, "esphome_wake", esphome_wake_worker_fn, (void *)NULL, 4096, AOS_DEFAULT_APP_PRI - 2);
+
+  aos_sem_new(&s_announce_sem, 0);
+  aos_sem_new(&s_announce_done_sem, 0);
+  aos_task_new_ext(&task_handle, "esphome_announce", esphome_announce_fn, (void *)NULL, 4096, AOS_DEFAULT_APP_PRI);
 }
 
 // Toggles which backend the real wake-word event triggers -- see
@@ -761,11 +905,11 @@ void cmd_esphome_wake_enable(char *wbuf, int wbuf_len, int argc, char **argv) {
   if (argc >= 2) {
     s_esphome_wake_enabled = (atoi(argv[1]) != 0);
   }
-  LOGI(TAG, "esphome_wake_enable: real wake word now uses %s (resets to Wyoming on reboot)",
+  LOGI(TAG, "esphome_wake_enable: real wake word now uses %s (resets to ESPHome on reboot)",
        s_esphome_wake_enabled ? "ESPHome" : "Wyoming");
 }
 
 void cli_reg_cmd_esphome_wake_enable(void) {
-  static const struct cli_command cmd_info = {"esphome_wake_enable", "0|1: real wake word triggers Wyoming(0, default) or ESPHome(1)", cmd_esphome_wake_enable};
+  static const struct cli_command cmd_info = {"esphome_wake_enable", "0|1: real wake word triggers Wyoming(0) or ESPHome(1, default)", cmd_esphome_wake_enable};
   aos_cli_register_command(&cmd_info);
 }

@@ -18,6 +18,7 @@
 #include "key_msg/app_key_msg.h"
 #include "event_mgr/app_event.h"
 #include "wyoming/wyoming.h"
+#include "ota/ota.h"
 #include "mbedtls/threading.h"
 #include "app_main.h"
 #include "version.h"
@@ -48,6 +49,9 @@ int smartspeaker_main(int argc, char *argv[])
     board_yoc_init();
 
     app_sys_init();
+
+    /* Needs KV. As early as possible, so a crashing update is rolled back. */
+    ota_boot_check();
 
     /* KV is only initialized as part of app_sys_init() above -- reload
      * anything that tried to read its persisted state earlier during

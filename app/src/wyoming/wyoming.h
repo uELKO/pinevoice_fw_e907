@@ -17,4 +17,8 @@ void wyoming_init();
 void wyoming_stop_playback(void);
 bool wyoming_is_playback_active(void);
 
+// Starts an ESPHome voice turn, as if the wake word had been heard. Returns
+// false if the wake path is switched to Wyoming (see esphome_wake_enable).
+bool wyoming_trigger_esphome_listen(void);
+
 #endif // APP_WYOMING_H_

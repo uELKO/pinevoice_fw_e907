@@ -2,6 +2,7 @@
  * Copyright (C) 2019-2022 Alibaba Group Holding Limited
  */
 
+#include <esphome_api/esphome_api.h>
 #include <ulog/ulog.h>
 
 #include <uservice/eventid.h>
@@ -103,7 +104,8 @@ static void app_event_mgr(uint32_t event_id, const void *data, void *context)
 
             /*网络连接*/
         case EVENT_STATUS_WIFI_CONN_SUCCESS:
-            light_show_state_set(LIGHT_SHOW_SAT_CONN_PENDING);
+            light_show_state_set(esphome_api_voice_assistant_subscribed() ? LIGHT_SHOW_READY
+                                                                          : LIGHT_SHOW_SAT_CONN_PENDING);
             break;
         case EVENT_STATUS_WIFI_CONN_FAILED:
             if (light_show_state_get() != LIGHT_SHOW_PROVISIONING) { // TODO: Eugh, rework

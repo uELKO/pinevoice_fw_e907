@@ -16,7 +16,9 @@
 #include "http_config.h"
 #include "../display/pwm_led/pwm_led.h"
 #include "../player/auto_volume.h"
+#include "../ota/ota.h"
 #include "../sys/app_sys.h"
+#include <esphome_api/esphome_api.h>
 #include "wifi_mgmr_ext.h"
 
 /* Sets the codec's hardware gain register (0~100) -- see app_key_msg.c for
@@ -25,6 +27,7 @@ extern int volume2db2regval(int val);
 
 #define TAG "MQTT"
 
+#define MQTT_BROKER_KV       "mqtt_broker"
 #define MQTT_CHECK_DELAY_MS  2000
 #define MQTT_RETRY_DELAY_MS  5000
 #define MQTT_TOPIC_MAX       80
@@ -37,6 +40,7 @@ enum mqtt_cmd_topic {
     MQTT_CMD_TOPIC_VOLUME,
     MQTT_CMD_TOPIC_VOL_MIN,
     MQTT_CMD_TOPIC_VOL_MAX,
+    MQTT_CMD_TOPIC_OTA,
 };
 
 static char s_mac_id[13]; /* "aabbccddeeff" */
@@ -44,6 +48,8 @@ static char s_mqtt_user[64];
 static char s_mqtt_pass[64];
 static mqtt_client_t *s_mqtt_client;
 static enum mqtt_cmd_topic s_incoming_topic;
+static char s_ota_cmd[270]; /* "<url> <sha256>", may arrive in pieces */
+static size_t s_ota_cmd_len;
 
 static void mqtt_pub(const char *topic, const char *payload, u16_t len, u8_t retain)
 {
@@ -80,7 +86,31 @@ static void mqtt_publish_volume_state(void)
 
 void mqtt_client_notify_volume_changed(void)
 {
-    mqtt_publish_volume_state();
+    LOCK_TCPIP_CORE();
+    if (s_mqtt_client != NULL && mqtt_client_is_connected(s_mqtt_client)) {
+        mqtt_publish_volume_state();
+    }
+    UNLOCK_TCPIP_CORE();
+}
+
+/* Caller must hold the tcpip core lock (or run on the tcpip thread). */
+static void mqtt_publish_ota_state(void)
+{
+    char topic[MQTT_TOPIC_MAX];
+    char payload[200];
+
+    ota_status_str(payload, sizeof(payload));
+    snprintf(topic, sizeof(topic), "pinevoice/%s/ota/state", s_mac_id);
+    mqtt_pub(topic, payload, strlen(payload), 1);
+}
+
+void mqtt_client_publish_ota_state(void)
+{
+    LOCK_TCPIP_CORE();
+    if (s_mqtt_client != NULL && mqtt_client_is_connected(s_mqtt_client)) {
+        mqtt_publish_ota_state();
+    }
+    UNLOCK_TCPIP_CORE();
 }
 
 static void mqtt_publish_auto_vol_state(void)
@@ -175,6 +205,9 @@ static void mqtt_incoming_publish_cb(void *arg, const char *topic, u32_t tot_len
         s_incoming_topic = MQTT_CMD_TOPIC_VOL_MIN;
     } else if (strstr(topic, "/auto_vol_max/set")) {
         s_incoming_topic = MQTT_CMD_TOPIC_VOL_MAX;
+    } else if (strstr(topic, "/ota/set")) {
+        s_incoming_topic = MQTT_CMD_TOPIC_OTA;
+        s_ota_cmd_len = 0;
     } else {
         s_incoming_topic = MQTT_CMD_TOPIC_NONE;
     }
@@ -187,7 +220,20 @@ static void mqtt_incoming_data_cb(void *arg, const u8_t *data, u16_t len, u8_t f
     int min_pct, max_pct;
 
     (void)arg;
-    (void)flags;
+
+    if (s_incoming_topic == MQTT_CMD_TOPIC_OTA) {
+        if (s_ota_cmd_len + len >= sizeof(s_ota_cmd)) {
+            s_incoming_topic = MQTT_CMD_TOPIC_NONE;
+            return;
+        }
+        memcpy(s_ota_cmd + s_ota_cmd_len, data, len);
+        s_ota_cmd_len += len;
+        if (flags & MQTT_DATA_FLAG_LAST) {
+            s_ota_cmd[s_ota_cmd_len] = 0;
+            ota_request(s_ota_cmd, false);
+        }
+        return;
+    }
 
     memcpy(payload, data, n);
     payload[n] = 0;
@@ -246,6 +292,9 @@ static void mqtt_connection_cb(mqtt_client_t *client, void *arg, mqtt_connection
     snprintf(topic, sizeof(topic), "pinevoice/%s/auto_vol_max/set", s_mac_id);
     mqtt_subscribe(client, topic, 0, NULL, NULL);
 
+    snprintf(topic, sizeof(topic), "pinevoice/%s/ota/set", s_mac_id);
+    mqtt_subscribe(client, topic, 0, NULL, NULL);
+
     snprintf(topic, sizeof(topic), "pinevoice/%s/status", s_mac_id);
     mqtt_pub(topic, "online", 6, 1);
 
@@ -253,6 +302,7 @@ static void mqtt_connection_cb(mqtt_client_t *client, void *arg, mqtt_connection
     mqtt_publish_led_idle_state(led_idle_get_enabled());
     mqtt_publish_volume_state();
     mqtt_publish_auto_vol_state();
+    mqtt_publish_ota_state();
 }
 
 static void mqtt_client_task(void *arg)
@@ -272,7 +322,20 @@ static void mqtt_client_task(void *arg)
             continue;
         }
 
-        uint32_t peer = wsat_server_get_peer_addr();
+        /* The broker runs on the Home Assistant host: take the address of
+         * whichever protocol HA is connected with. */
+        /* Once a broker accepted us its address is pinned: neither protocol
+         * authenticates its peer, and the broker can trigger firmware
+         * updates. After moving the broker, delete the KV key. */
+        int pinned = 0;
+        aos_kv_getint(MQTT_BROKER_KV, &pinned);
+        uint32_t peer = (uint32_t)pinned;
+        if (peer == 0) {
+            peer = esphome_api_get_peer_addr();
+        }
+        if (peer == 0) {
+            peer = wsat_server_get_peer_addr();
+        }
         if (peer == 0) {
             aos_msleep(MQTT_CHECK_DELAY_MS);
             continue;
@@ -300,6 +363,10 @@ static void mqtt_client_task(void *arg)
 
         if (s_mqtt_client == NULL) {
             s_mqtt_client = mqtt_client_new();
+            if (s_mqtt_client == NULL) {
+                aos_msleep(MQTT_RETRY_DELAY_MS);
+                continue;
+            }
         }
 
         LOCK_TCPIP_CORE();
@@ -318,6 +385,9 @@ static void mqtt_client_task(void *arg)
             LOCK_TCPIP_CORE();
             connected = mqtt_client_is_connected(s_mqtt_client);
             UNLOCK_TCPIP_CORE();
+            if (connected && pinned == 0 && aos_kv_setint(MQTT_BROKER_KV, (int)peer) == 0) {
+                pinned = (int)peer;
+            }
         } while (connected);
     }
 }

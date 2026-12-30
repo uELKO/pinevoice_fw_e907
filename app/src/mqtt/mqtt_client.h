@@ -5,6 +5,8 @@
  * credentials are set via the web form and a Wyoming/HA peer is known)
  * and publishes the Home Assistant MQTT Discovery card: restart button,
  * LED idle switch, volume slider, auto-volume range. */
+/* Publishes the current OTA status if connected. Not from the tcpip thread. */
+void mqtt_client_publish_ota_state(void);
 void mqtt_client_start(void);
 
 /* Call after the volume changes through a non-MQTT path (e.g. physical
