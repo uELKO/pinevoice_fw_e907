@@ -165,6 +165,7 @@ source_file:
   - app/src/improv/*.c
   - app/src/mqtt/*.c
   - app/src/ota/*.c
+  - app/src/timers/*.c
   # - app/src/bt/*.c
 
 

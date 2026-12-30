@@ -15,6 +15,7 @@
 #include "../mqtt/mqtt_client.h"
 #include "../esphome_api/esphome_mdns.h"
 #include "../ota/ota.h"
+#include "../timers/timers.h"
 #include <esphome_api/esphome_api.h>
 #include <esphome_api/esphome_proto.h>
 #include "wyoming.h"
@@ -47,6 +48,10 @@ static void mic_evt_cb(int source, mic_event_id_t evt_id, void *data, int size) 
   switch (evt_id) {
     case MIC_EVENT_SESSION_START: {
       LOGD(TAG, "WAKE UP!!!");
+      if (timers_dismiss()) {
+        // "Alexa" alone silences a ringing timer, nothing more.
+        break;
+      }
       local_wakeup_audio_play("chime.opus");
       if (s_esphome_wake_enabled) {
         esphome_wake_trigger();
@@ -421,6 +426,7 @@ void wyoming_init()
 {
   // Before the mic: its wake callback signals this worker.
   esphome_wake_worker_start();
+  timers_init();
 
   aui_mic_register();
 
@@ -468,6 +474,7 @@ void wyoming_init()
     esphome_api_set_voice_assistant_event_callback(va_test_event_cb);
     esphome_api_set_subscription_callback(esphome_subscription_cb);
     esphome_api_set_announce_callback(esphome_announce_cb);
+    esphome_api_set_timer_callback(timers_on_event);
     esphome_api_start();
   }
 }

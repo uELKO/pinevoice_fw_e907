@@ -22,6 +22,7 @@
 #include <wyoming/satellite.h>
 #include <yoc/mic.h>
 #include "../wyoming/wyoming.h"
+#include "../timers/timers.h"
 #define TAG "keymsg"
 
 #define MESSAGE_NUM 10
@@ -101,6 +102,9 @@ static void key_msg_proc_task(void *arg)
                 }
                 app_event_update(EVENT_PLAYER_CHANGE);
 #else
+                if (timers_dismiss()) {
+                    break;
+                }
                 // While a TTS reply is playing, the center button stops it
                 // instead of starting a new wake -- otherwise there was no
                 // way to interrupt a long reply (found 2026-09-28).
