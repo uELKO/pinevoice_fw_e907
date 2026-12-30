@@ -21,6 +21,7 @@
 #include "../player/auto_volume.h"
 #include <wyoming/satellite.h>
 #include <yoc/mic.h>
+#include "../wyoming/wyoming.h"
 #define TAG "keymsg"
 
 #define MESSAGE_NUM 10
@@ -100,9 +101,17 @@ static void key_msg_proc_task(void *arg)
                 }
                 app_event_update(EVENT_PLAYER_CHANGE);
 #else
+                // While a TTS reply is playing, the center button stops it
+                // instead of starting a new wake -- otherwise there was no
+                // way to interrupt a long reply (found 2026-09-28).
+                if (wyoming_is_playback_active()) {
+                    LOGD("zz", "center pressed: stopping playback");
+                    wyoming_stop_playback();
+                    break;
+                }
                 LOGD("zz", "center pressedd");
                 int32_t ret = wsat_wake_detection();
-                
+
                 if (!app_network_internet_is_connected() || ret == -WSAT_ERROR_SAT_DISCONNECTED) {
                     if (!app_network_internet_is_connected()) {
                         local_audio_play("wifi-is-disconnected.opus");

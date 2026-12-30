@@ -40,6 +40,7 @@ static uint8_t data_ready = 0;
 // power cycle alone recovers, no reflash needed.
 static volatile bool s_esphome_wake_enabled = false;
 static void esphome_wake_trigger(void);
+static void esphome_followup_trigger(const char *conversation_id);
 static void esphome_wake_worker_start(void);
 
 static void mic_evt_cb(int source, mic_event_id_t evt_id, void *data, int size) {
@@ -98,6 +99,22 @@ static struct wsat_wake wake = {
 // only ever adds an extra, independent forward of the same already-captured
 // PCM, so Wyoming's own pipeline is never affected by it.
 static volatile bool s_esphome_streaming = false;
+// Signaled by va_test_event_cb() the moment streaming actually stops, so
+// esphome_run_voice_assistant_session() can wait-with-timeout instead of
+// blindly sleeping for the full timeout regardless of early completion.
+static aos_sem_t s_esphome_stream_stop_sem;
+static bool s_esphome_stream_stop_sem_ready = false;
+
+// Follow-up-conversation state (see TODO.md, "Follow-up-Logik"). Captured
+// from INTENT_END's data items in va_test_event_cb() below, reset at the
+// start of every new turn in esphome_run_voice_assistant_session() so a
+// turn that never reaches INTENT_END (error, no speech) can't leave stale
+// state for some later, unrelated playback-finish to pick up. Consumed (and
+// cleared) exactly once, in va_test_player_event()'s PLAYER_EVENT_FINISH,
+// which is specifically the point where "wait for the reply to finish, then
+// start listening again" belongs.
+static char s_va_conversation_id[64] = {0};
+static volatile bool s_va_continue_conversation = false;
 
 static void mic_streamer_fn(void *arg)
 {
@@ -147,6 +164,12 @@ struct wsat_microphone mic = {
 
 static nsfifo_t* g_playback_fifo;
 static player_t* g_player;
+// Tracks whether g_player is actively playing Wyoming-streamed TTS, so
+// wyoming_stop_playback() (see below, driven by the center/"Punkt" button)
+// knows there's something to stop, and so a stop-triggered event can't
+// double-run this callback's own cleanup (nsfifo_close on an
+// already-closed fifo would be a real crash risk).
+static volatile bool s_wyoming_tts_playing = false;
 
 // Home Assistant sends audio-start for an announcement before its TTS audio
 // exists, so the first chunk can arrive several seconds later (slow cloud
@@ -175,12 +198,17 @@ static void _player_event(player_t *player, uint8_t type, const void *data, uint
   case PLAYER_EVENT_ERROR:
     // Previously only stopped the player: the LED stayed on "answer" (green)
     // and the FIFO stayed open, so the next audio-start failed to open it.
+    if (!s_wyoming_tts_playing) break;
+    s_wyoming_tts_playing = false;
     LOGE(TAG, "Error player!");
     playback_cleanup();
     break;
   case PLAYER_EVENT_START:
+    s_wyoming_tts_playing = true;
     break;
   case PLAYER_EVENT_FINISH:
+    if (!s_wyoming_tts_playing) break;
+    s_wyoming_tts_playing = false;
     LOGD(TAG, "Finish playing! :)");
     playback_cleanup();
     break;
@@ -455,28 +483,71 @@ void cli_reg_cmd_wyoming(void) {
 // nothing about this test path can affect Wyoming's existing, working
 // playback pipeline.
 static player_t *s_va_test_player = NULL;
+// Same idempotency purpose as s_wyoming_tts_playing above.
+static volatile bool s_va_tts_playing = false;
 
 static void va_test_player_event(player_t *player, uint8_t type, const void *data, uint32_t len)
 {
   UNUSED(data);
   UNUSED(len);
   switch (type) {
+  case PLAYER_EVENT_START:
+    s_va_tts_playing = true;
+    break;
   case PLAYER_EVENT_ERROR:
+    if (!s_va_tts_playing) break;
+    s_va_tts_playing = false;
     LOGE(TAG, "esphome_va_test: TTS playback error");
     player_stop(s_va_test_player);
     light_show_state_msg_send(LIGHT_SHOW_READY, NULL);
     break;
   case PLAYER_EVENT_FINISH:
+    if (!s_va_tts_playing) break;
+    s_va_tts_playing = false;
     LOGI(TAG, "esphome_va_test: TTS playback finished");
     player_stop(s_va_test_player);
     // Mirrors Wyoming's own _player_event() FINISH handling above -- LED
     // goes back to ready only once playback actually finishes, not on
     // RUN_END (which arrives well before the HTTP fetch+playback is done).
     light_show_state_msg_send(LIGHT_SHOW_READY, NULL);
+    // Follow-up question (HA's assist_pipeline set continue_conversation=1
+    // on this turn's INTENT_END): start listening again now, same
+    // conversation_id, no wake word needed -- this is the whole point of
+    // the ESPHome migration (see TODO.md, Wyoming has no equivalent).
+    if (s_va_continue_conversation) {
+      s_va_continue_conversation = false;
+      LOGI(TAG, "esphome_va: continue_conversation=1, re-listening (conversation_id=%s)", s_va_conversation_id);
+      esphome_followup_trigger(s_va_conversation_id);
+    }
     break;
   default:
     break;
   }
+}
+
+// Driven by the center/"Punkt" button (KEY_MSG_PLAY in app_key_msg.c) so a
+// long TTS reply can be interrupted instead of leaving the user stuck (found
+// 2026-09-28: a long, multi-sentence HA reply with no way to stop it).
+// Explicitly does its own cleanup (LED, fifo, flags) rather than relying on
+// player_stop() to synchronously re-invoke the event callbacks above --
+// works correctly either way, since those callbacks are now idempotent.
+void wyoming_stop_playback(void)
+{
+  s_va_continue_conversation = false;
+  if (s_wyoming_tts_playing) {
+    s_wyoming_tts_playing = false;
+    playback_cleanup();
+  }
+  if (s_va_tts_playing) {
+    s_va_tts_playing = false;
+    player_stop(s_va_test_player);
+    light_show_state_msg_send(LIGHT_SHOW_READY, NULL);
+  }
+}
+
+bool wyoming_is_playback_active(void)
+{
+  return s_wyoming_tts_playing || s_va_tts_playing;
 }
 
 static void va_test_play_tts(const char *url)
@@ -502,6 +573,9 @@ static void va_test_event_cb(uint32_t event_type, const char *name, const char *
     s_esphome_streaming = false;
     esphome_api_send_voice_assistant_audio(NULL, 0, true);
     LOGI(TAG, "esphome_va: stopped audio streaming (event_type=%u)", (unsigned)event_type);
+    if (s_esphome_stream_stop_sem_ready) {
+      aos_sem_signal(&s_esphome_stream_stop_sem);
+    }
   }
 
   // LED states, mirroring fback_handle_sys_event()'s Wyoming-driven mapping
@@ -517,6 +591,16 @@ static void va_test_event_cb(uint32_t event_type, const char *name, const char *
     light_show_state_msg_send(LIGHT_SHOW_ERROR, LIGHT_SHOW_MSG_FLAGS(LIGHT_SHOW_MSG_FLAG_INTERRUPT));
   } else if (event_type == ESPB_VA_EVENT_TTS_START) {
     light_show_state_msg_send(LIGHT_SHOW_ANSWER, LIGHT_SHOW_MSG_FLAGS(LIGHT_SHOW_MSG_FLAG_INTERRUPT));
+  } else if (event_type == ESPB_VA_EVENT_INTENT_END) {
+    // Arrives as separate (name, value) calls for the same event -- capture
+    // both; acted on later once TTS playback for this same turn finishes
+    // (see va_test_player_event()'s PLAYER_EVENT_FINISH).
+    if (strcmp(name, "conversation_id") == 0) {
+      strncpy(s_va_conversation_id, value, sizeof(s_va_conversation_id) - 1);
+      s_va_conversation_id[sizeof(s_va_conversation_id) - 1] = '\0';
+    } else if (strcmp(name, "continue_conversation") == 0) {
+      s_va_continue_conversation = (strcmp(value, "1") == 0);
+    }
   }
 
   if (event_type == ESPB_VA_EVENT_TTS_END && strcmp(name, "url") == 0) {
@@ -529,23 +613,30 @@ static void va_test_event_cb(uint32_t event_type, const char *name, const char *
 // event callback once TTS_END arrives). Shared by the CLI test command and,
 // when s_esphome_wake_enabled, the real wake-word path (see
 // esphome_wake_worker_fn below) -- exactly what was verified manually
-// against real HA on 2026-09-26 (see TODO.md), just reachable from two
-// different triggers now.
-static void esphome_run_voice_assistant_session(void)
+// against real HA on 2026-09-26 (see TODO.md), just reachable from three
+// different triggers now (CLI, real wake word, follow-up). conversation_id
+// is "" for a fresh turn (new conversation) or a HA-issued id to continue
+// an existing one after a follow-up question.
+static void esphome_run_voice_assistant_session(const char *conversation_id)
 {
   uint32_t port = 0;
   bool va_error = false;
+  // Reset here, not just after consuming it, so a turn that errors out
+  // before ever reaching INTENT_END can't leave a stale continue-conversation
+  // flag from a previous, unrelated turn for some later playback-finish to
+  // act on.
+  s_va_continue_conversation = false;
   // Mirrors fback_handle_sys_event()'s WSAT_SYS_EVENT_WAKE_DETECTION -- we
   // are, from here on, actively listening for this turn.
   light_show_state_msg_send(LIGHT_SHOW_LISTENING, LIGHT_SHOW_MSG_FLAGS(LIGHT_SHOW_MSG_FLAG_INTERRUPT));
-  LOGI(TAG, "esphome_va: sending VoiceAssistantRequest...");
+  LOGI(TAG, "esphome_va: sending VoiceAssistantRequest (conversation_id='%s')...", conversation_id);
   // USE_WAKE_WORD asks HA to run its OWN wake-word stage server-side, which
   // errors with "wake-engine-missing" on this satellite (on-device wake
   // word only, nothing configured for HA to run) -- confirmed 2026-09-26 by
   // decoding the VoiceAssistantEventResponse ERROR event. USE_VAD alone
   // means "wake word already happened locally, start the pipeline here".
   bool ok = esphome_api_send_voice_assistant_start(
-      "", ESPB_VA_REQUEST_USE_VAD, 5000, &port, &va_error);
+      conversation_id, ESPB_VA_REQUEST_USE_VAD, 5000, &port, &va_error);
   if (!ok) {
     LOGE(TAG, "esphome_va: no VoiceAssistantResponse (no HA connection or timeout)");
     local_audio_play("wsat-is-disconnected.opus");
@@ -561,12 +652,26 @@ static void esphome_run_voice_assistant_session(void)
   }
 
   LOGI(TAG, "esphome_va: streaming mic audio (stops on STT end)");
+  if (!s_esphome_stream_stop_sem_ready) {
+    aos_sem_new(&s_esphome_stream_stop_sem, 0);
+    s_esphome_stream_stop_sem_ready = true;
+  }
+  // Drain any stale signal from a previous turn's timeout path racing this
+  // one (same reasoning as the drain in esphome_api_send_voice_assistant_
+  // start()).
+  while (aos_sem_wait(&s_esphome_stream_stop_sem, 0) == 0) { }
   s_esphome_streaming = true;
-  // Normally stopped much sooner by va_test_event_cb() on STT_END/ERROR/
-  // RUN_END; this is only a safety net against a pipeline that never signals
-  // one of those (so we don't stream forever).
-  aos_msleep(15000);
-  if (s_esphome_streaming) {
+  // Bug found 2026-09-28 (via the wakeup-timestamp diagnostics above): this
+  // used to be a flat aos_msleep(15000) -- which blocks *this task* for the
+  // full 15s no matter how soon va_test_event_cb() actually stopped
+  // streaming, so a follow-up turn starting while this task was still stuck
+  // in that leftover sleep couldn't be picked up until the sleep expired.
+  // That's what the ~5s follow-up latency actually was (turn started at
+  // T, follow-up fired at T+~5s, sleep ran until T+15s -- the worker task
+  // simply wasn't back at aos_sem_wait() yet). A real wait-with-timeout,
+  // signaled by va_test_event_cb() the moment streaming actually stops,
+  // returns immediately instead.
+  if (aos_sem_wait(&s_esphome_stream_stop_sem, 15000) != 0 && s_esphome_streaming) {
     s_esphome_streaming = false;
     esphome_api_send_voice_assistant_audio(NULL, 0, true);
     LOGW(TAG, "esphome_va: no STT-end/error/run-end event within 15s, stopped by timeout");
@@ -580,7 +685,7 @@ static void esphome_run_voice_assistant_session(void)
 // HA from the console independent of s_esphome_wake_enabled/the real
 // wake-word path.
 void cmd_esphome_va_test(char *wbuf, int wbuf_len, int argc, char **argv) {
-  esphome_run_voice_assistant_session();
+  esphome_run_voice_assistant_session("");
 }
 
 void cli_reg_cmd_esphome_va_test(void) {
@@ -593,17 +698,40 @@ void cli_reg_cmd_esphome_va_test(void) {
 // immediately, exactly like wsat_wake_detection() itself only posts to
 // Wyoming's own async state machine rather than running the turn inline.
 static aos_sem_t s_esphome_wake_sem;
+// What the worker should pass to esphome_run_voice_assistant_session() the
+// next time it wakes -- "" for a fresh turn (real wake word), or a
+// conversation_id for a follow-up. Set immediately before signaling. Known,
+// accepted race: if a real wake word and a follow-up trigger land within
+// microseconds of each other (practically never, since a follow-up only
+// fires right as a reply finishes playing), the second write could be
+// consumed by the wrong queued signal. Not worth a queue for how rare this
+// is in practice.
+static char s_esphome_pending_conversation_id[64] = {0};
 
 static void esphome_wake_worker_fn(void *arg)
 {
   while (1) {
     aos_sem_wait(&s_esphome_wake_sem, AOS_WAIT_FOREVER);
-    esphome_run_voice_assistant_session();
+    // Kept from the 2026-09-28 investigation into a ~5s follow-up latency
+    // (root cause: esphome_run_voice_assistant_session()'s old flat
+    // aos_msleep(15000), see its own comment below) -- still useful as a
+    // quick trace of exactly when each turn actually starts.
+    LOGI(TAG, "esphome_wake_worker: woke up, running session (conversation_id='%s')", s_esphome_pending_conversation_id);
+    esphome_run_voice_assistant_session(s_esphome_pending_conversation_id);
   }
 }
 
 static void esphome_wake_trigger(void)
 {
+  s_esphome_pending_conversation_id[0] = '\0';
+  aos_sem_signal(&s_esphome_wake_sem);
+}
+
+static void esphome_followup_trigger(const char *conversation_id)
+{
+  strncpy(s_esphome_pending_conversation_id, conversation_id, sizeof(s_esphome_pending_conversation_id) - 1);
+  s_esphome_pending_conversation_id[sizeof(s_esphome_pending_conversation_id) - 1] = '\0';
+  LOGI(TAG, "esphome_followup_trigger: signaling worker");
   aos_sem_signal(&s_esphome_wake_sem);
 }
 
@@ -615,7 +743,16 @@ static void esphome_wake_worker_start(void)
 {
   aos_sem_new(&s_esphome_wake_sem, 0);
   aos_task_t task_handle;
-  aos_task_new_ext(&task_handle, "esphome_wake", esphome_wake_worker_fn, (void *)NULL, 4096, AOS_DEFAULT_APP_PRI);
+  // Rhino priority: lower number = higher priority (confirmed against
+  // components/rhino/k_sched.c). Virtually every task in this SDK
+  // (mic_streamer, wyoming_server, esphome_api, netmgr, the smart_audio
+  // player task, ...) runs at the same AOS_DEFAULT_APP_PRI, so a small bump
+  // lets this latency-sensitive task preempt same-priority background work
+  // instead of waiting its turn in round-robin scheduling. Added 2026-09-28
+  // alongside the real fix for that day's ~5s follow-up latency (the flat
+  // aos_msleep(15000) in esphome_run_voice_assistant_session(), see its
+  // comment) -- this bump alone didn't fix it, but is still worth keeping.
+  aos_task_new_ext(&task_handle, "esphome_wake", esphome_wake_worker_fn, (void *)NULL, 4096, AOS_DEFAULT_APP_PRI - 2);
 }
 
 // Toggles which backend the real wake-word event triggers -- see
