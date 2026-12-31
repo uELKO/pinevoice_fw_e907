@@ -169,6 +169,7 @@ source_file:
   - app/src/media/*.c
   - app/src/election/*.c
   - app/src/alarms/*.c
+  - app/src/call_stats/*.c
   # - app/src/bt/*.c
 
 

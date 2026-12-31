@@ -19,6 +19,7 @@
 #include "../timers/timers.h"
 #include "../media/media_player.h"
 #include "../election/election.h"
+#include "../call_stats/call_stats.h"
 #include "../alarms/alarms.h"
 #include <esphome_api/esphome_api.h>
 #include <esphome_api/esphome_proto.h>
@@ -548,6 +549,7 @@ void wyoming_init()
     esphome_api_set_timer_callback(timers_on_event);
     alarms_init();
     dnd_init();
+    call_stats_init();
     media_player_init();
     election_init(mac, wake_accepted);
     esphome_api_start();
@@ -808,6 +810,7 @@ void wyoming_play_announcement(const char *url)
 static void esphome_subscription_cb(bool subscribed)
 {
   if (!subscribed) {
+    call_stats_turn_failed();
     s_va_run_deadline = 0;
   }
   light_show_state_set(subscribed ? LIGHT_SHOW_READY : LIGHT_SHOW_SAT_CONN_PENDING);
@@ -822,6 +825,15 @@ static void esphome_subscription_cb(bool subscribed)
 // already-async player_play() call.
 static void va_test_event_cb(uint32_t event_type, const char *name, const char *value)
 {
+  if (event_type == ESPB_VA_EVENT_RUN_START) {
+    call_stats_turn_running();
+  } else if (event_type == ESPB_VA_EVENT_STT_END && strcmp(name, "text") == 0) {
+    call_stats_turn_text(value);
+  } else if (event_type == ESPB_VA_EVENT_ERROR && strcmp(name, "message") != 0) {
+    call_stats_turn_error(value);
+  } else if (event_type == ESPB_VA_EVENT_RUN_END) {
+    call_stats_turn_error("");
+  }
   if (event_type == ESPB_VA_EVENT_TTS_START) {
     s_va_tts_pending = true;
   } else if (event_type == ESPB_VA_EVENT_ERROR) {
@@ -896,6 +908,7 @@ static void esphome_run_voice_assistant_session(const char *conversation_id)
   s_va_tts_pending = false;
   s_va_run_ended = false;
   s_va_run_deadline = aos_now_ms() + VA_RUN_MAX_MS;
+  call_stats_turn_start(from_wake);
   media_player_hold();
   // Reset here, not just after consuming it, so a turn that errors out
   // before ever reaching INTENT_END can't leave a stale continue-conversation
@@ -915,6 +928,7 @@ static void esphome_run_voice_assistant_session(const char *conversation_id)
       conversation_id, ESPB_VA_REQUEST_USE_VAD, 5000, &port, &va_error);
   if (!ok) {
     s_va_run_deadline = 0;
+    call_stats_turn_failed();
     LOGE(TAG, "esphome_va: no VoiceAssistantResponse (no HA connection or timeout)");
     local_audio_play("wsat-is-disconnected.opus");
     light_show_state_set(LIGHT_SHOW_READY);
@@ -923,6 +937,7 @@ static void esphome_run_voice_assistant_session(const char *conversation_id)
   }
   LOGI(TAG, "esphome_va: VoiceAssistantResponse port=%u error=%d", (unsigned)port, (int)va_error);
   if (va_error) {
+    call_stats_turn_failed();
     s_va_run_deadline = 0;
     light_show_state_set(LIGHT_SHOW_READY);
     light_show_state_msg_send(LIGHT_SHOW_ERROR, LIGHT_SHOW_MSG_FLAGS(LIGHT_SHOW_MSG_FLAG_INTERRUPT));
@@ -976,6 +991,9 @@ static void esphome_run_voice_assistant_session(const char *conversation_id)
   }
   if (!stopped && ended && s_esphome_streaming) {
     // HA transcribes what it has and goes on as usual.
+    if (spoken_ms < SPEECH_MIN_MS) {
+      call_stats_turn_quiet();
+    }
     s_esphome_streaming = false;
     esphome_api_send_voice_assistant_audio(NULL, 0, true);
     LOGI(TAG, "esphome_va: end of speech by the device, %d ms spoken", spoken_ms);
@@ -983,6 +1001,7 @@ static void esphome_run_voice_assistant_session(const char *conversation_id)
     s_esphome_streaming = false;
     esphome_api_send_voice_assistant_audio(NULL, 0, true);
     s_va_run_deadline = 0;
+    call_stats_turn_failed();
     LOGW(TAG, "esphome_va: no STT-end/error/run-end event within 15s, stopped by timeout");
     light_show_state_set(LIGHT_SHOW_READY);
     light_show_state_msg_send(LIGHT_SHOW_ERROR, LIGHT_SHOW_MSG_FLAGS(LIGHT_SHOW_MSG_FLAG_INTERRUPT));

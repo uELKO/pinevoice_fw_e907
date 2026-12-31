@@ -25,9 +25,11 @@
 #include "../wyoming/wyoming.h"
 #include "../timers/timers.h"
 #include "../media/media_player.h"
+#include <esphome_api/esphome_api.h>
 #define TAG "keymsg"
 
 #define MESSAGE_NUM 10
+#define DOUBLE_PRESS_MS 400
 
 static uint8_t     s_q_buffer[sizeof(int) * MESSAGE_NUM];
 static aos_queue_t s_queue;
@@ -56,10 +58,17 @@ __attribute__(( weak )) int smartspeak_key_key_msg_factory_pressed(void)
 static void key_msg_proc_task(void *arg)
 {
     int    keymsg_id;
+    int    next_id = 0;
+    bool   has_next = false;
     size_t len;
 
     while (1) {
-        aos_queue_recv(&s_queue, AOS_WAIT_FOREVER, &keymsg_id, &len);
+        if (has_next) {
+            keymsg_id = next_id;
+            has_next = false;
+        } else {
+            aos_queue_recv(&s_queue, AOS_WAIT_FOREVER, &keymsg_id, &len);
+        }
         app_event_update(EVENT_KEY_PRESSED);
         if (app_sys_get_boot_reason() == BOOT_REASON_FACTORY_MODE) {
             LOGI(TAG, "keymsg_id=%d\n", keymsg_id); 
@@ -135,6 +144,14 @@ static void key_msg_proc_task(void *arg)
             } break;
 
             case KEY_MSG_USER:
+                // Twice: Home Assistant skips to the next track.
+                has_next = aos_queue_recv(&s_queue, DOUBLE_PRESS_MS, &next_id, &len) == 0;
+                if (has_next && next_id == KEY_MSG_USER) {
+                    has_next = false;
+                    bool sent = esphome_api_send_double_press();
+                    LOGI(TAG, "double press, sent: %d", (int)sent);
+                    break;
+                }
                 media_player_toggle();
                 break;
 
