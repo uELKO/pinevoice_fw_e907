@@ -13,6 +13,7 @@
 #include "../player/auto_volume.h"
 #include "../player/sound_profile.h"
 #include "../mqtt/mqtt_client.h"
+#include "../snapcast/snapcast.h"
 #include "../timers/timers.h"
 #include "../wyoming/wyoming.h"
 
@@ -81,8 +82,7 @@ static void player_event(void *user, uint8_t type, const void *data, uint32_t le
     }
 }
 
-// Something else needs the speaker or the microphone.
-static bool speaker_busy(void)
+bool media_player_speaker_busy(void)
 {
     return wyoming_is_voice_busy() || timers_ringing() || smtaudio_get_state() == SMTAUDIO_STATE_PLAYING;
 }
@@ -115,6 +115,7 @@ static void pause_locked(void)
 
 void media_player_hold(void)
 {
+    snapcast_hold();
     if (!s_ready) {
         return;
     }
@@ -141,6 +142,17 @@ static void set_volume(int vol)
     s_muted = false;
     auto_volume_notify_manual_change();
     mqtt_client_notify_volume_changed();
+}
+
+int media_player_get_volume(void)
+{
+    return saved_volume();
+}
+
+void media_player_set_volume(int vol)
+{
+    set_volume(vol);
+    media_player_notify_volume();
 }
 
 static void set_mute(bool mute)
@@ -191,6 +203,7 @@ static void on_command(const esphome_api_media_command_t *cmd)
     aos_mutex_lock(&s_lock, AOS_WAIT_FOREVER);
     if (cmd->has_volume) {
         set_volume((int)(cmd->volume * 100.0f + 0.5f));
+        snapcast_notify_volume();
     }
     if (cmd->media_url && cmd->media_url[0]) {
         if (strlen(cmd->media_url) >= sizeof(s_url)) {
@@ -254,6 +267,7 @@ static void media_task(void *arg)
 
         if (s_volume_changed) {
             s_volume_changed = false;
+            snapcast_notify_volume();
             s_muted = false;
             changed = true;
         }
@@ -305,7 +319,7 @@ static void media_task(void *arg)
             s_offline_since = 0;
         } else {
             long long now = aos_now_ms();
-            if (speaker_busy()) {
+            if (media_player_speaker_busy()) {
                 s_hold_until = now + RESUME_DELAY_MS;
             }
             if (s_want == ESPB_MEDIA_STATE_PAUSED || now < s_hold_until) {

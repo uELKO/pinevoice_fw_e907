@@ -20,6 +20,7 @@
 #include "../media/media_player.h"
 #include "../election/election.h"
 #include "../call_stats/call_stats.h"
+#include "../snapcast/snapcast.h"
 #include "../alarms/alarms.h"
 #include <esphome_api/esphome_api.h>
 #include <esphome_api/esphome_proto.h>
@@ -551,6 +552,7 @@ void wyoming_init()
     dnd_init();
     call_stats_init();
     media_player_init();
+    snapcast_init(mac);
     election_init(mac, wake_accepted);
     esphome_api_start();
   }

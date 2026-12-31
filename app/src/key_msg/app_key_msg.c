@@ -148,11 +148,15 @@ static void key_msg_proc_task(void *arg)
                 has_next = aos_queue_recv(&s_queue, DOUBLE_PRESS_MS, &next_id, &len) == 0;
                 if (has_next && next_id == KEY_MSG_USER) {
                     has_next = false;
-                    bool sent = esphome_api_send_double_press();
+                    bool sent = esphome_api_send_button(true);
                     LOGI(TAG, "double press, sent: %d", (int)sent);
                     break;
                 }
-                media_player_toggle();
+                if (!media_player_toggle()) {
+                    // Synchronized music is controlled by the server.
+                    bool sent = esphome_api_send_button(false);
+                    LOGI(TAG, "press, sent: %d", (int)sent);
+                }
                 break;
 
             case KEY_MSG_WIFI_PROV:

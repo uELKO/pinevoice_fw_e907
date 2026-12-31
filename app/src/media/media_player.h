@@ -20,6 +20,12 @@ bool media_player_is_active(void);
 // Pauses or continues the music. Returns false if there is none.
 bool media_player_toggle(void);
 
+// Something other than music needs the speaker or the microphone.
+bool media_player_speaker_busy(void);
+
+int media_player_get_volume(void);
+void media_player_set_volume(int vol);
+
 // The volume was changed by the buttons or MQTT: tell Home Assistant.
 void media_player_notify_volume(void);
 
