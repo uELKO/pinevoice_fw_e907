@@ -13,4 +13,7 @@ void sound_profile_set_music(bool music);
 // equalizer takes away, so a setting is about as loud with and without it.
 void sound_profile_set_volume(int vol);
 
+// Uptime in ms when audio was last handed to the speaker.
+long long sound_profile_last_audio_ms(void);
+
 #endif // SOUND_PROFILE_H_

@@ -16,6 +16,8 @@
 #include "../timers/timers.h"
 #include "../wyoming/wyoming.h"
 
+extern int app_network_internet_is_connected(void);
+
 #define TAG "media"
 
 // Silence between the end of an answer and the music coming back. Also covers
@@ -23,6 +25,15 @@
 #define RESUME_DELAY_MS 700
 #define VOLUME_STEP     10
 #define URL_MAX_LEN     1024
+
+// A stream that breaks is started again. Without network this waits.
+static const int RETRY_MS[] = { 1000, 2000, 4000, 8000, 15000 };
+#define RETRIES        (int)(sizeof(RETRY_MS) / sizeof(RETRY_MS[0]))
+#define RETRY_RESET_MS 60000 // played this long: forget earlier failures
+#define OFFLINE_MAX_MS (5 * 60 * 1000)
+// The player does not notice when a stream stops delivering.
+#define SILENT_MAX_MS  8000
+#define START_MAX_MS   20000 // until the first sound: ffmpeg, buffering
 
 typedef enum { DEV_STOPPED, DEV_PLAYING, DEV_HELD } dev_state_t;
 
@@ -36,6 +47,11 @@ static volatile dev_state_t s_dev = DEV_STOPPED; // what the player does
 static bool s_start_pending = false;             // s_url must be (re)started
 static char s_url[URL_MAX_LEN];
 static long long s_hold_until = 0;
+static int s_retries = 0;
+static long long s_retry_at = 0;
+static long long s_started_at = 0;
+static long long s_offline_since = 0;
+static long long s_sound_by = 0; // give up if there was no sound by then
 static bool s_muted = false;
 
 // Set from the player's own task, which must not take s_lock.
@@ -58,7 +74,9 @@ static void player_event(void *user, uint8_t type, const void *data, uint32_t le
 {
     if (type == PLAYER_EVENT_ERROR || type == PLAYER_EVENT_FINISH) {
         LOGD(TAG, "player event %u", (unsigned)type);
-        s_ended = type;
+        if (s_ended != PLAYER_EVENT_ERROR) { // an end after an error is still an error
+            s_ended = type;
+        }
         aos_sem_signal(&s_sem);
     }
 }
@@ -142,6 +160,26 @@ void media_player_notify_volume(void)
     }
 }
 
+// The play/pause button.
+bool media_player_toggle(void)
+{
+    if (!s_ready) {
+        return false;
+    }
+    aos_mutex_lock(&s_lock, AOS_WAIT_FOREVER);
+    const bool active = media_player_is_active();
+    if (active) {
+        s_want = s_want == ESPB_MEDIA_STATE_PLAYING ? ESPB_MEDIA_STATE_PAUSED : ESPB_MEDIA_STATE_PLAYING;
+    }
+    aos_mutex_unlock(&s_lock);
+    if (!active) {
+        return false;
+    }
+    report();
+    aos_sem_signal(&s_sem);
+    return true;
+}
+
 // Runs on the esphome_api connection task: only records the wish.
 static void on_command(const esphome_api_media_command_t *cmd)
 {
@@ -160,6 +198,9 @@ static void on_command(const esphome_api_media_command_t *cmd)
         } else {
             strcpy(s_url, cmd->media_url);
             s_start_pending = true;
+            s_retries = 0;
+            s_retry_at = 0;
+            s_offline_since = 0;
             s_want = ESPB_MEDIA_STATE_PLAYING;
         }
     } else if (cmd->has_command) {
@@ -217,17 +258,51 @@ static void media_task(void *arg)
             changed = true;
         }
 
+        if (s_dev == DEV_PLAYING && !s_ended) {
+            long long now = aos_now_ms();
+            long long by = sound_profile_last_audio_ms() + SILENT_MAX_MS;
+            if (now > s_sound_by && now > by) {
+                LOGW(TAG, "no sound any more");
+                s_ended = PLAYER_EVENT_ERROR;
+            }
+        }
+
         // An end that belongs to a stream about to be replaced is ignored.
         if (s_ended && !s_start_pending && s_dev != DEV_STOPPED) {
-            LOGI(TAG, "%s", s_ended == PLAYER_EVENT_ERROR ? "stream failed" : "stream finished");
+            const long long now = aos_now_ms();
+            const bool online = app_network_internet_is_connected();
+            // Without network even a regular end is none.
+            const bool failed = s_ended == PLAYER_EVENT_ERROR || !online;
             stop_locked();
-            s_want = ESPB_MEDIA_STATE_IDLE;
-            changed = true;
+            if (now - s_started_at > RETRY_RESET_MS) {
+                s_retries = 0;
+            }
+            if (failed && s_retries < RETRIES) {
+                s_retry_at = now + RETRY_MS[s_retries++];
+                s_offline_since = online ? 0 : now;
+                s_start_pending = true;
+                LOGW(TAG, "stream broke, attempt %d%s", s_retries, online ? "" : " once the network is back");
+            } else {
+                LOGI(TAG, "%s", failed ? "stream failed" : "stream finished");
+                s_want = ESPB_MEDIA_STATE_IDLE;
+                changed = true;
+            }
+        }
+        if (s_start_pending && s_offline_since) {
+            if (app_network_internet_is_connected()) {
+                s_offline_since = 0;
+                s_retry_at = aos_now_ms() + RETRY_MS[0];
+            } else if (aos_now_ms() - s_offline_since > OFFLINE_MAX_MS) {
+                s_offline_since = 0;
+                s_want = ESPB_MEDIA_STATE_IDLE;
+                changed = true;
+            }
         }
 
         if (s_want == ESPB_MEDIA_STATE_IDLE) {
             stop_locked();
             s_start_pending = false;
+            s_offline_since = 0;
         } else {
             long long now = aos_now_ms();
             if (speaker_busy()) {
@@ -235,9 +310,13 @@ static void media_task(void *arg)
             }
             if (s_want == ESPB_MEDIA_STATE_PAUSED || now < s_hold_until) {
                 pause_locked();
+            } else if (s_start_pending && (now < s_retry_at || s_offline_since)) {
+                // waiting for the next attempt
             } else if (s_start_pending) {
                 stop_locked();
                 s_start_pending = false;
+                s_started_at = now;
+                s_sound_by = now + START_MAX_MS;
                 LOGI(TAG, "playing %s", s_url);
                 s_dev = DEV_PLAYING;
                 sound_profile_set_music(true);
@@ -249,6 +328,7 @@ static void media_task(void *arg)
                 }
             } else if (s_dev == DEV_HELD) {
                 s_dev = DEV_PLAYING;
+                s_sound_by = now + SILENT_MAX_MS;
                 sound_profile_set_music(true);
                 if (player_resume(s_player) != 0) {
                     LOGE(TAG, "could not resume");

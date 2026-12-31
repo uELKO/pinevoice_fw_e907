@@ -3,6 +3,7 @@
 
 #include <aos/cli.h>
 #include <aos/kernel.h>
+#include <aos/kv.h>
 #include <ulog/ulog.h>
 #include <wyoming/satellite.h>
 #include <yoc/mic.h>
@@ -489,6 +490,7 @@ void wyoming_start(void)
 // register it.
 static void va_test_event_cb(uint32_t event_type, const char *name, const char *value);
 static void esphome_subscription_cb(bool subscribed);
+static void dnd_init(void);
 static void esphome_announce_cb(const char *media_id, const char *preannounce_id, bool start_conversation);
 
 void wyoming_init()
@@ -545,6 +547,7 @@ void wyoming_init()
     esphome_api_set_announce_callback(esphome_announce_cb);
     esphome_api_set_timer_callback(timers_on_event);
     alarms_init();
+    dnd_init();
     media_player_init();
     election_init(mac, wake_accepted);
     esphome_api_start();
@@ -584,6 +587,17 @@ static volatile bool s_va_run_ended = false;
 // own task: optional pre-announce sound, then the message, then a
 // VoiceAssistantAnnounceFinished so HA's action call returns.
 #define ANNOUNCE_TIMEOUT_MS (180 * 1000)
+// Do not disturb: no announcements. Answers, timers and alarms still sound.
+#define DND_KV "dnd"
+static volatile bool s_dnd = false;
+
+static void on_dnd(bool on)
+{
+  s_dnd = on;
+  aos_kv_setint(DND_KV, on);
+  esphome_api_set_dnd_state(on);
+  LOGI(TAG, "do not disturb: %d", (int)on);
+}
 static aos_sem_t s_announce_sem;
 static aos_sem_t s_announce_done_sem;
 // busy: from accepting a request until it is answered. announcing: the player
@@ -597,6 +611,15 @@ static bool s_announce_report = false;
 static char s_announce_url[384];
 static char s_announce_pre_url[384];
 static bool s_announce_start_conversation = false;
+
+static void dnd_init(void)
+{
+  int on = 0;
+  aos_kv_getint(DND_KV, &on);
+  s_dnd = on != 0;
+  esphome_api_set_dnd_state(s_dnd);
+  esphome_api_set_dnd_callback(on_dnd);
+}
 
 static void va_announce_part_done(bool ok)
 {
@@ -744,6 +767,11 @@ static void esphome_announce_fn(void *arg)
 // Runs on the esphome_api connection task.
 static void esphome_announce_cb(const char *media_id, const char *preannounce_id, bool start_conversation)
 {
+  if (s_dnd) {
+    LOGI(TAG, "announce: do not disturb, skipped");
+    esphome_api_send_announce_finished(true);
+    return;
+  }
   if (s_announce_busy || media_id[0] == '\0') {
     LOGW(TAG, "announce: busy or empty, rejecting");
     esphome_api_send_announce_finished(false);
@@ -760,6 +788,10 @@ static void esphome_announce_cb(const char *media_id, const char *preannounce_id
 // play_media with announce: true. Same task as esphome_announce_cb().
 void wyoming_play_announcement(const char *url)
 {
+  if (s_dnd) {
+    LOGI(TAG, "announcement: do not disturb, skipped");
+    return;
+  }
   if (s_announce_busy || strlen(url) >= sizeof(s_announce_url)) {
     LOGW(TAG, "announcement: busy or url too long, dropped");
     return;

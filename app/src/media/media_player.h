@@ -17,6 +17,9 @@ void media_player_hold(void);
 // Music is loaded (playing or paused).
 bool media_player_is_active(void);
 
+// Pauses or continues the music. Returns false if there is none.
+bool media_player_toggle(void);
+
 // The volume was changed by the buttons or MQTT: tell Home Assistant.
 void media_player_notify_volume(void);
 

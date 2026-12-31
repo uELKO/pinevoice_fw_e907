@@ -1,5 +1,6 @@
 #include "sound_profile.h"
 
+#include <math.h>
 #include <stdint.h>
 #include <aos/kernel.h>
 #include <board.h>
@@ -31,7 +32,14 @@ static const uint32_t s_flat_eq[] = { 0x20000, 0, 0, 0, 0 };
 #define MUSIC_VOL_OFFSET 28
 #define MUSIC_VOL_KNEE   50
 
+// Above the knee the hardware has little left, so music is also driven into a
+// limiter, up to this much at full volume.
+#define MUSIC_DRIVE_DB   8.0f
+#define LIMIT_LEVEL      32000.0f
+#define LIMIT_RELEASE    0.99990f // per frame at 48 kHz, about 0.2 s
+
 static aos_mutex_t s_lock;
+static volatile float s_drive = 1.0f; // 1 = effect off
 static bool s_music = false;
 static int s_vol = 0;
 
@@ -51,7 +59,52 @@ static void apply_volume(void)
         v = v <= MUSIC_VOL_KNEE ? v + MUSIC_VOL_OFFSET
                                 : knee_out + (v - MUSIC_VOL_KNEE) * (100 - knee_out) / (100 - MUSIC_VOL_KNEE);
     }
+    float over = s_vol > MUSIC_VOL_KNEE ? (float)(s_vol - MUSIC_VOL_KNEE) / (100 - MUSIC_VOL_KNEE) : 0;
+    s_drive = s_music ? powf(10.0f, over * MUSIC_DRIVE_DB / 20.0f) : 1.0f;
     volume2db2regval(v);
+}
+
+static volatile uint32_t s_last_audio_ms = 0; // 32 bit: read and written in one go
+
+long long sound_profile_last_audio_ms(void)
+{
+    long long now = aos_now_ms();
+    return now - (uint32_t)((uint32_t)now - s_last_audio_ms);
+}
+
+// Called by the sound driver for everything that is played, see bl606p_drv.c.
+// Peak limiter: comes down at once and recovers slowly.
+int snd_out_effect(const int16_t *in, int16_t *out, int frames, int channels, int commit)
+{
+    static float s_env = 0;
+    static float drive = 1.0f;
+
+    if (!commit) {
+        s_last_audio_ms = (uint32_t)aos_now_ms();
+        // Both passes over the same audio must agree.
+        drive = s_drive;
+        if (drive <= 1.001f) {
+            s_env = 0;
+            return 0;
+        }
+    }
+    float env = s_env;
+    for (int i = 0; i < frames; i++) {
+        float peak = 0;
+        for (int c = 0; c < channels; c++) {
+            float a = fabsf(in[i * channels + c] * drive);
+            peak = a > peak ? a : peak;
+        }
+        env = peak > env ? peak : env * LIMIT_RELEASE;
+        float gain = env > LIMIT_LEVEL ? drive * LIMIT_LEVEL / env : drive;
+        for (int c = 0; c < channels; c++) {
+            out[i * channels + c] = (int16_t)(in[i * channels + c] * gain);
+        }
+    }
+    if (commit) {
+        s_env = env;
+    }
+    return 1;
 }
 
 void sound_profile_set_volume(int vol)

@@ -134,6 +134,10 @@ static void key_msg_proc_task(void *arg)
 #endif
             } break;
 
+            case KEY_MSG_USER:
+                media_player_toggle();
+                break;
+
             case KEY_MSG_WIFI_PROV:
                 LOGD(TAG, "wifi prov");
                 // aos_kv_setint("wprov_method", WIFI_PROVISION_SOFTAP);
