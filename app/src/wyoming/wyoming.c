@@ -17,6 +17,7 @@
 #include "../ota/ota.h"
 #include "../timers/timers.h"
 #include "../media/media_player.h"
+#include "../election/election.h"
 #include <esphome_api/esphome_api.h>
 #include <esphome_api/esphome_proto.h>
 #include "wyoming.h"
@@ -28,11 +29,8 @@
 #include <stdlib.h>
 
 #define AUD_SAMP_CNT 5
-static uint8_t audio_data[2][320*AUD_SAMP_CNT];
-static uint8_t audio_data_sel = 0;
 static aos_sem_t audio_sem;
 static uint8_t buffers_cnt = 0;
-static uint8_t data_ready = 0;
 
 #define TAG "wyoming"
 
@@ -40,9 +38,31 @@ static uint8_t data_ready = 0;
 // since 2026-12-30 (Home Assistant no longer has a Wyoming entry for this
 // device); cmd_esphome_wake_enable can switch to Wyoming until reboot.
 static volatile bool s_esphome_wake_enabled = true;
-static void esphome_wake_trigger(void);
+static void esphome_wake_trigger(bool from_wake, uint32_t chunk);
 static void esphome_followup_trigger(const char *conversation_id);
 static void esphome_wake_worker_start(void);
+static volatile uint32_t s_esphome_session_active;
+
+// Microphone audio of the last 1.6 s in chunks of 50 ms. Written by the
+// microphone callback, sent by mic_streamer_fn(). The history makes a command
+// complete that is spoken right after the wake word although the turn starts
+// later, and bridges a slow network.
+#define PCM_CHUNKS 32
+#define PCM_CHUNK  (320 * AUD_SAMP_CNT)
+static uint8_t s_pcm[PCM_CHUNKS][PCM_CHUNK];
+static volatile uint32_t s_pcm_written = 0;  // complete chunks so far
+static volatile uint32_t s_stream_start = 0; // first chunk of the current turn
+static volatile uint32_t s_stream_turn = 0;  // changes with every turn
+// Where the pending turn begins; only valid if it came from a wake word.
+static volatile bool s_turn_from_wake = false;
+static volatile uint32_t s_turn_chunk = 0;
+
+// This device answers the wake word.
+static void wake_accepted(uint32_t chunk)
+{
+  local_wakeup_audio_play("chime.opus");
+  esphome_wake_trigger(true, chunk);
+}
 
 static void mic_evt_cb(int source, mic_event_id_t evt_id, void *data, int size) {
   static uint32_t i = 0;
@@ -51,13 +71,27 @@ static void mic_evt_cb(int source, mic_event_id_t evt_id, void *data, int size) 
       LOGD(TAG, "WAKE UP!!!");
       if (timers_dismiss()) {
         // "Alexa" alone silences a ringing timer, nothing more.
+        election_consume();
+        break;
+      }
+      if (s_esphome_wake_enabled) {
+        const mic_kws_t *kws = data;
+        int level = kws && size == sizeof(*kws) ? kws->score : 0;
+        uint32_t chunk = s_pcm_written;
+        if (s_esphome_session_active) {
+          break; // already listening
+        }
+        if (!esphome_api_voice_assistant_subscribed()) {
+          level = ELECTION_LEVEL_LAST;
+        } else if (wyoming_is_playback_active()) {
+          level += 60; // whoever is talking right now is meant when interrupted
+        }
+        if (!election_wake(level, chunk)) {
+          wake_accepted(chunk);
+        }
         break;
       }
       local_wakeup_audio_play("chime.opus");
-      if (s_esphome_wake_enabled) {
-        esphome_wake_trigger();
-        break;
-      }
       int32_t ret = wsat_wake_detection();
       if (!app_network_internet_is_connected() || ret == -WSAT_ERROR_SAT_DISCONNECTED) {
         if (!app_network_internet_is_connected()) {
@@ -70,15 +104,11 @@ static void mic_evt_cb(int source, mic_event_id_t evt_id, void *data, int size) 
       break;
     }
     case MIC_EVENT_PCM_DATA: {
-      memcpy(audio_data[audio_data_sel] + (320 * buffers_cnt), data, size);
+      memcpy(s_pcm[s_pcm_written % PCM_CHUNKS] + (320 * buffers_cnt), data, size);
       buffers_cnt++;
       if (buffers_cnt >= AUD_SAMP_CNT) {
-        if (data_ready) {
-          LOGE(TAG, "Data not processed");
-        }
         buffers_cnt = 0;
-        audio_data_sel = audio_data_sel ? 0 : 1;
-        data_ready = 1;
+        __atomic_store_n(&s_pcm_written, s_pcm_written + 1, __ATOMIC_RELEASE);
         aos_sem_signal(&audio_sem);
       }
       break;
@@ -121,17 +151,38 @@ static bool s_esphome_stream_stop_sem_ready = false;
 static char s_va_conversation_id[64] = {0};
 static volatile bool s_va_continue_conversation = false;
 
+// Next chunk to handle, skipping what the microphone has overwritten.
+static uint32_t pcm_clamp(uint32_t next, uint32_t written)
+{
+  // The one after the newest is being written, one more as a margin.
+  return written - next > PCM_CHUNKS - 2 ? written - (PCM_CHUNKS - 2) : next;
+}
+
 static void mic_streamer_fn(void *arg)
 {
+  uint32_t satellite_next = 0;
+  uint32_t next = 0;
+  uint32_t turn = 0;
   while (1) {
     aos_sem_wait(&audio_sem, AOS_WAIT_FOREVER);
-    static uint8_t data[320*AUD_SAMP_CNT];
-    uint8_t data_sel = audio_data_sel ? 0 : 1;
-    memcpy(data, audio_data[data_sel], sizeof(data));
-    data_ready = 0;
-    wsat_mic_write_data(data, sizeof(data));
-    if (s_esphome_streaming) {
-      esphome_api_send_voice_assistant_audio(data, sizeof(data), false);
+    uint32_t written;
+    while (satellite_next != (written = __atomic_load_n(&s_pcm_written, __ATOMIC_ACQUIRE))) {
+      satellite_next = pcm_clamp(satellite_next, written);
+      wsat_mic_write_data(s_pcm[satellite_next % PCM_CHUNKS], PCM_CHUNK);
+      satellite_next++;
+    }
+    while (s_esphome_streaming) {
+      if (turn != s_stream_turn) {
+        turn = s_stream_turn;
+        next = s_stream_start;
+      }
+      written = __atomic_load_n(&s_pcm_written, __ATOMIC_ACQUIRE);
+      if (next == written) {
+        break;
+      }
+      next = pcm_clamp(next, written);
+      esphome_api_send_voice_assistant_audio(s_pcm[next % PCM_CHUNKS], PCM_CHUNK, false);
+      next++;
     }
   }
 }
@@ -478,6 +529,7 @@ void wyoming_init()
     esphome_api_set_announce_callback(esphome_announce_cb);
     esphome_api_set_timer_callback(timers_on_event);
     media_player_init();
+    election_init(mac, wake_accepted);
     esphome_api_start();
   }
 }
@@ -789,6 +841,9 @@ static void esphome_run_voice_assistant_session(const char *conversation_id)
 {
   uint32_t port = 0;
   bool va_error = false;
+  const bool from_wake = s_turn_from_wake;
+  const uint32_t from_chunk = s_turn_chunk;
+  s_turn_from_wake = false;
   s_va_tts_pending = false;
   s_va_run_ended = false;
   s_va_run_deadline = aos_now_ms() + VA_RUN_MAX_MS;
@@ -834,7 +889,10 @@ static void esphome_run_voice_assistant_session(const char *conversation_id)
   // one (same reasoning as the drain in esphome_api_send_voice_assistant_
   // start()).
   while (aos_sem_wait(&s_esphome_stream_stop_sem, 0) == 0) { }
+  s_stream_start = from_wake ? from_chunk : s_pcm_written;
+  s_stream_turn++;
   s_esphome_streaming = true;
+  aos_sem_signal(&audio_sem);
   // Bug found 2026-09-28 (via the wakeup-timestamp diagnostics above): this
   // used to be a flat aos_msleep(15000) -- which blocks *this task* for the
   // full 15s no matter how soon va_test_event_cb() actually stopped
@@ -860,7 +918,7 @@ static void esphome_run_voice_assistant_session(const char *conversation_id)
 // HA from the console independent of s_esphome_wake_enabled/the real
 // wake-word path.
 void cmd_esphome_va_test(char *wbuf, int wbuf_len, int argc, char **argv) {
-  esphome_wake_trigger();
+  esphome_wake_trigger(false, 0);
 }
 
 void cli_reg_cmd_esphome_va_test(void) {
@@ -904,7 +962,7 @@ static void esphome_wake_worker_fn(void *arg)
   }
 }
 
-static void esphome_wake_trigger(void)
+static void esphome_wake_trigger(bool from_wake, uint32_t chunk)
 {
   if (__atomic_exchange_n(&s_esphome_session_active, 1, __ATOMIC_ACQ_REL) != 0) {
     // Already listening; queueing this would start an unwanted extra turn
@@ -912,6 +970,8 @@ static void esphome_wake_trigger(void)
     LOGD(TAG, "esphome_wake_trigger: session active, ignored");
     return;
   }
+  s_turn_chunk = chunk;
+  s_turn_from_wake = from_wake;
   s_esphome_pending_conversation_id[0] = '\0';
   aos_sem_signal(&s_esphome_wake_sem);
 }
@@ -933,7 +993,7 @@ bool wyoming_trigger_esphome_listen(void)
     light_show_state_msg_send(LIGHT_SHOW_ERROR, LIGHT_SHOW_MSG_FLAGS(LIGHT_SHOW_MSG_FLAG_INTERRUPT));
     return true;
   }
-  esphome_wake_trigger();
+  esphome_wake_trigger(false, 0);
   return true;
 }
 
