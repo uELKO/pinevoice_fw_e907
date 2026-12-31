@@ -21,6 +21,9 @@ bool wyoming_is_playback_active(void);
 // announcements.
 bool wyoming_is_voice_busy(void);
 
+// From the C906: somebody started or stopped talking.
+void wyoming_on_speech(bool speaking);
+
 // Plays a URL as an announcement; dropped if one is already running.
 void wyoming_play_announcement(const char *url);
 

@@ -18,6 +18,7 @@
 #include "../timers/timers.h"
 #include "../media/media_player.h"
 #include "../election/election.h"
+#include "../alarms/alarms.h"
 #include <esphome_api/esphome_api.h>
 #include <esphome_api/esphome_proto.h>
 #include "wyoming.h"
@@ -62,6 +63,21 @@ static void wake_accepted(uint32_t chunk)
 {
   local_wakeup_audio_play("chime.opus");
   esphome_wake_trigger(true, chunk);
+}
+
+// Home Assistant only notices a command after 0.3 s of clear speech. "Lauter"
+// is shorter, then it listens on until its 15 s are over. So the device ends
+// the turn itself if HA has not done it by then.
+#define SPEECH_MIN_MS      120  // less is a click
+#define SPEECH_SILENCE_MS  900  // HA is normally faster
+#define SPEECH_WAIT_MS     6000 // nobody said anything
+#define SPEECH_TURN_MAX_MS 15000
+#define SPEECH_SKIP_MS     200  // may still be the wake word
+static volatile bool s_speaking = false;
+
+void wyoming_on_speech(bool speaking)
+{
+  s_speaking = speaking;
 }
 
 static void mic_evt_cb(int source, mic_event_id_t evt_id, void *data, int size) {
@@ -528,6 +544,7 @@ void wyoming_init()
     esphome_api_set_subscription_callback(esphome_subscription_cb);
     esphome_api_set_announce_callback(esphome_announce_cb);
     esphome_api_set_timer_callback(timers_on_event);
+    alarms_init();
     media_player_init();
     election_init(mac, wake_accepted);
     esphome_api_start();
@@ -903,7 +920,34 @@ static void esphome_run_voice_assistant_session(const char *conversation_id)
   // simply wasn't back at aos_sem_wait() yet). A real wait-with-timeout,
   // signaled by va_test_event_cb() the moment streaming actually stops,
   // returns immediately instead.
-  if (aos_sem_wait(&s_esphome_stream_stop_sem, 15000) != 0 && s_esphome_streaming) {
+  // In between, the device looks for the end of speech on its own.
+  const long long started = aos_now_ms();
+  long long last_speech = 0;
+  int spoken_ms = 0;
+  bool stopped;
+  bool ended = false;
+  while (!(stopped = aos_sem_wait(&s_esphome_stream_stop_sem, 40) == 0)) {
+    long long now = aos_now_ms();
+    bool speaking = s_speaking;
+    if (speaking && now - started > SPEECH_SKIP_MS) {
+      last_speech = now;
+      spoken_ms += 40;
+    }
+    bool silent = spoken_ms >= SPEECH_MIN_MS && now - last_speech > SPEECH_SILENCE_MS;
+    if (silent || (!speaking && spoken_ms < SPEECH_MIN_MS && now - started > SPEECH_WAIT_MS)) {
+      ended = true;
+      break;
+    }
+    if (now - started > SPEECH_TURN_MAX_MS) {
+      break;
+    }
+  }
+  if (!stopped && ended && s_esphome_streaming) {
+    // HA transcribes what it has and goes on as usual.
+    s_esphome_streaming = false;
+    esphome_api_send_voice_assistant_audio(NULL, 0, true);
+    LOGI(TAG, "esphome_va: end of speech by the device, %d ms spoken", spoken_ms);
+  } else if (!stopped && s_esphome_streaming) {
     s_esphome_streaming = false;
     esphome_api_send_voice_assistant_audio(NULL, 0, true);
     s_va_run_deadline = 0;

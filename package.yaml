@@ -168,6 +168,7 @@ source_file:
   - app/src/timers/*.c
   - app/src/media/*.c
   - app/src/election/*.c
+  - app/src/alarms/*.c
   # - app/src/bt/*.c
 
 
