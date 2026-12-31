@@ -17,6 +17,7 @@
 #include "../display/pwm_led/pwm_led.h"
 #include "../player/auto_volume.h"
 #include "../ota/ota.h"
+#include "../media/media_player.h"
 #include "../sys/app_sys.h"
 #include <esphome_api/esphome_api.h>
 #include "wifi_mgmr_ext.h"
@@ -251,6 +252,7 @@ static void mqtt_incoming_data_cb(void *arg, const u8_t *data, u16_t len, u8_t f
         volume2db2regval(smtaudio_vol_get());
         auto_volume_notify_manual_change();
         mqtt_publish_volume_state();
+        media_player_notify_volume();
         break;
     case MQTT_CMD_TOPIC_VOL_MIN:
         auto_volume_get_range(&min_pct, &max_pct);

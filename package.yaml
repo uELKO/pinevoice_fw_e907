@@ -166,6 +166,7 @@ source_file:
   - app/src/mqtt/*.c
   - app/src/ota/*.c
   - app/src/timers/*.c
+  - app/src/media/*.c
   # - app/src/bt/*.c
 
 

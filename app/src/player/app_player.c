@@ -12,6 +12,7 @@
 #include "event_mgr/app_event.h"
 
 #include "app_main.h"
+#include "../media/media_player.h"
 
 #define TAG "app_player"
 
@@ -29,6 +30,7 @@ static int _audio_play_(const char *name, int resume)
     char local_url[64];
 
     snprintf(local_url, sizeof(local_url), "file:///mnt/%s", name);
+    media_player_hold();
 
     return smtaudio_start(MEDIA_SYSTEM, local_url, 0, resume);
 }

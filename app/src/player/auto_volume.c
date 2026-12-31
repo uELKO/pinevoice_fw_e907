@@ -3,6 +3,8 @@
 #include <smart_audio.h>
 
 #include "auto_volume.h"
+#include "../media/media_player.h"
+#include "../wyoming/wyoming.h"
 
 /* Bounded so ambient-driven adjustments can never drown out or fall below
  * a sane range of the user's actual saved volume. Runtime-configurable
@@ -87,7 +89,7 @@ void auto_volume_on_ambient_level(float level)
 {
     /* Don't nudge the volume mid-playback; wait for the next report once
      * idle again so the change isn't audible as a jump. */
-    if (smtaudio_get_state() == SMTAUDIO_STATE_PLAYING) {
+    if (smtaudio_get_state() == SMTAUDIO_STATE_PLAYING || media_player_is_active() || wyoming_is_playback_active()) {
         return;
     }
 

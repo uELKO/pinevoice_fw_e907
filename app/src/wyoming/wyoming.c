@@ -16,6 +16,7 @@
 #include "../esphome_api/esphome_mdns.h"
 #include "../ota/ota.h"
 #include "../timers/timers.h"
+#include "../media/media_player.h"
 #include <esphome_api/esphome_api.h>
 #include <esphome_api/esphome_proto.h>
 #include "wyoming.h"
@@ -240,6 +241,7 @@ static int32_t snd_start_stream(uint32_t rate, uint8_t width, uint8_t channels)
     return -1;
   }
 
+  media_player_hold();
   player_play(g_player, fifo_tts_url, 0);
   LOGD(TAG, "Start stream %d", rate);
   return 0;
@@ -475,6 +477,7 @@ void wyoming_init()
     esphome_api_set_subscription_callback(esphome_subscription_cb);
     esphome_api_set_announce_callback(esphome_announce_cb);
     esphome_api_set_timer_callback(timers_on_event);
+    media_player_init();
     esphome_api_start();
   }
 }
@@ -498,6 +501,15 @@ void cli_reg_cmd_wyoming(void) {
 static player_t *s_va_test_player = NULL;
 // Same idempotency purpose as s_wyoming_tts_playing above.
 static volatile bool s_va_tts_playing = false;
+// A turn runs from the request until HA's RUN_END or ERROR; the answer's
+// playback has started by then. 0 = no turn, otherwise when to stop believing
+// in it, in case HA never reports the end.
+#define VA_RUN_MAX_MS (60 * 1000)
+static volatile long long s_va_run_deadline = 0;
+// The answer is being synthesized; its URL may arrive after RUN_END.
+#define VA_TTS_WAIT_MS (15 * 1000)
+static volatile bool s_va_tts_pending = false;
+static volatile bool s_va_run_ended = false;
 
 // Announcements (assist_satellite.announce / start_conversation) run on their
 // own task: optional pre-announce sound, then the message, then a
@@ -511,6 +523,8 @@ static volatile bool s_announce_busy = false;
 static volatile bool s_announcing = false;
 static volatile bool s_announce_cancelled = false;
 static volatile bool s_announce_ok = false;
+// Asked for as an announcement (HA waits for the answer), not as media.
+static bool s_announce_report = false;
 static char s_announce_url[384];
 static char s_announce_pre_url[384];
 static bool s_announce_start_conversation = false;
@@ -596,6 +610,7 @@ bool wyoming_is_playback_active(void)
 
 static void va_test_play_tts(const char *url)
 {
+  media_player_hold();
   if (!s_va_test_player) {
     ply_conf_t ply_cnf;
     player_conf_init(&ply_cnf);
@@ -646,8 +661,11 @@ static void esphome_announce_fn(void *arg)
     bool ok = !s_announce_cancelled && announce_play_part(s_announce_url);
     bool listen = ok && s_announce_start_conversation;
     s_announcing = false;
+    bool report = s_announce_report;
     s_announce_busy = false;
-    esphome_api_send_announce_finished(ok);
+    if (report) {
+      esphome_api_send_announce_finished(ok);
+    }
     if (listen) {
       esphome_followup_trigger("");
     }
@@ -665,6 +683,22 @@ static void esphome_announce_cb(const char *media_id, const char *preannounce_id
   strncpy(s_announce_url, media_id, sizeof(s_announce_url) - 1);
   strncpy(s_announce_pre_url, preannounce_id, sizeof(s_announce_pre_url) - 1);
   s_announce_start_conversation = start_conversation;
+  s_announce_report = true;
+  s_announce_busy = true;
+  aos_sem_signal(&s_announce_sem);
+}
+
+// play_media with announce: true. Same task as esphome_announce_cb().
+void wyoming_play_announcement(const char *url)
+{
+  if (s_announce_busy || strlen(url) >= sizeof(s_announce_url)) {
+    LOGW(TAG, "announcement: busy or url too long, dropped");
+    return;
+  }
+  strcpy(s_announce_url, url);
+  s_announce_pre_url[0] = '\0';
+  s_announce_start_conversation = false;
+  s_announce_report = false;
   s_announce_busy = true;
   aos_sem_signal(&s_announce_sem);
 }
@@ -672,6 +706,9 @@ static void esphome_announce_cb(const char *media_id, const char *preannounce_id
 // Runs on the esphome_api connection task.
 static void esphome_subscription_cb(bool subscribed)
 {
+  if (!subscribed) {
+    s_va_run_deadline = 0;
+  }
   light_show_state_set(subscribed ? LIGHT_SHOW_READY : LIGHT_SHOW_SAT_CONN_PENDING);
   if (subscribed) {
     // HA reached us and we can talk back: good enough to keep a new image.
@@ -684,6 +721,15 @@ static void esphome_subscription_cb(bool subscribed)
 // already-async player_play() call.
 static void va_test_event_cb(uint32_t event_type, const char *name, const char *value)
 {
+  if (event_type == ESPB_VA_EVENT_TTS_START) {
+    s_va_tts_pending = true;
+  } else if (event_type == ESPB_VA_EVENT_ERROR) {
+    s_va_tts_pending = false;
+    s_va_run_deadline = 0;
+  } else if (event_type == ESPB_VA_EVENT_RUN_END) {
+    s_va_run_ended = true;
+    s_va_run_deadline = s_va_tts_pending ? aos_now_ms() + VA_TTS_WAIT_MS : 0;
+  }
   if ((event_type == ESPB_VA_EVENT_STT_END || event_type == ESPB_VA_EVENT_ERROR ||
        event_type == ESPB_VA_EVENT_RUN_END) && s_esphome_streaming) {
     s_esphome_streaming = false;
@@ -722,6 +768,12 @@ static void va_test_event_cb(uint32_t event_type, const char *name, const char *
   if (event_type == ESPB_VA_EVENT_TTS_END && strcmp(name, "url") == 0 && !s_announcing) {
     va_test_play_tts(value);
   }
+  if (event_type == ESPB_VA_EVENT_TTS_END) {
+    s_va_tts_pending = false;
+    if (s_va_run_ended) {
+      s_va_run_deadline = 0;
+    }
+  }
 }
 
 // One full ESPHome voice-assistant turn: request -> stream mic audio until
@@ -737,6 +789,10 @@ static void esphome_run_voice_assistant_session(const char *conversation_id)
 {
   uint32_t port = 0;
   bool va_error = false;
+  s_va_tts_pending = false;
+  s_va_run_ended = false;
+  s_va_run_deadline = aos_now_ms() + VA_RUN_MAX_MS;
+  media_player_hold();
   // Reset here, not just after consuming it, so a turn that errors out
   // before ever reaching INTENT_END can't leave a stale continue-conversation
   // flag from a previous, unrelated turn for some later playback-finish to
@@ -754,6 +810,7 @@ static void esphome_run_voice_assistant_session(const char *conversation_id)
   bool ok = esphome_api_send_voice_assistant_start(
       conversation_id, ESPB_VA_REQUEST_USE_VAD, 5000, &port, &va_error);
   if (!ok) {
+    s_va_run_deadline = 0;
     LOGE(TAG, "esphome_va: no VoiceAssistantResponse (no HA connection or timeout)");
     local_audio_play("wsat-is-disconnected.opus");
     light_show_state_set(LIGHT_SHOW_READY);
@@ -762,6 +819,7 @@ static void esphome_run_voice_assistant_session(const char *conversation_id)
   }
   LOGI(TAG, "esphome_va: VoiceAssistantResponse port=%u error=%d", (unsigned)port, (int)va_error);
   if (va_error) {
+    s_va_run_deadline = 0;
     light_show_state_set(LIGHT_SHOW_READY);
     light_show_state_msg_send(LIGHT_SHOW_ERROR, LIGHT_SHOW_MSG_FLAGS(LIGHT_SHOW_MSG_FLAG_INTERRUPT));
     return;
@@ -790,6 +848,7 @@ static void esphome_run_voice_assistant_session(const char *conversation_id)
   if (aos_sem_wait(&s_esphome_stream_stop_sem, 15000) != 0 && s_esphome_streaming) {
     s_esphome_streaming = false;
     esphome_api_send_voice_assistant_audio(NULL, 0, true);
+    s_va_run_deadline = 0;
     LOGW(TAG, "esphome_va: no STT-end/error/run-end event within 15s, stopped by timeout");
     light_show_state_set(LIGHT_SHOW_READY);
     light_show_state_msg_send(LIGHT_SHOW_ERROR, LIGHT_SHOW_MSG_FLAGS(LIGHT_SHOW_MSG_FLAG_INTERRUPT));
@@ -855,6 +914,13 @@ static void esphome_wake_trigger(void)
   }
   s_esphome_pending_conversation_id[0] = '\0';
   aos_sem_signal(&s_esphome_wake_sem);
+}
+
+// Listening, waiting for an answer, or speaking.
+bool wyoming_is_voice_busy(void)
+{
+  return s_esphome_session_active || s_announce_busy || wyoming_is_playback_active() ||
+         aos_now_ms() < s_va_run_deadline;
 }
 
 bool wyoming_trigger_esphome_listen(void)

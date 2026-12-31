@@ -17,6 +17,13 @@ void wyoming_init();
 void wyoming_stop_playback(void);
 bool wyoming_is_playback_active(void);
 
+// True from the wake word until the answer has been spoken, and during
+// announcements.
+bool wyoming_is_voice_busy(void);
+
+// Plays a URL as an announcement; dropped if one is already running.
+void wyoming_play_announcement(const char *url);
+
 // Starts an ESPHome voice turn, as if the wake word had been heard. Returns
 // false if the wake path is switched to Wyoming (see esphome_wake_enable).
 bool wyoming_trigger_esphome_listen(void);

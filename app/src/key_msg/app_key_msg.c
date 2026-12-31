@@ -23,6 +23,7 @@
 #include <yoc/mic.h>
 #include "../wyoming/wyoming.h"
 #include "../timers/timers.h"
+#include "../media/media_player.h"
 #define TAG "keymsg"
 
 #define MESSAGE_NUM 10
@@ -71,6 +72,7 @@ static void key_msg_proc_task(void *arg)
                 volume2db2regval(smtaudio_vol_get());
                 auto_volume_notify_manual_change();
                 mqtt_client_notify_volume_changed();
+                media_player_notify_volume();
                 LOGD(TAG, "vol up:%d", smtaudio_vol_get());
                 local_wakeup_audio_play("chime.opus");
                 light_show_state_msg_send(LIGHT_SHOW_VOLUME_UP, LIGHT_SHOW_MSG_FLAGS(LIGHT_SHOW_MSG_FLAG_INTERRUPT));
@@ -81,6 +83,7 @@ static void key_msg_proc_task(void *arg)
                 volume2db2regval(smtaudio_vol_get());
                 auto_volume_notify_manual_change();
                 mqtt_client_notify_volume_changed();
+                media_player_notify_volume();
                 LOGD(TAG, "vol down:%d", smtaudio_vol_get());
                 local_wakeup_audio_play("chime.opus");
                 light_show_state_msg_send(LIGHT_SHOW_VOLUME_DOWN, LIGHT_SHOW_MSG_FLAGS(LIGHT_SHOW_MSG_FLAG_INTERRUPT));
