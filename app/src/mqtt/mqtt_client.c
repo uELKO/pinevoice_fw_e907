@@ -16,6 +16,7 @@
 #include "http_config.h"
 #include "../display/pwm_led/pwm_led.h"
 #include "../player/auto_volume.h"
+#include "../player/sound_profile.h"
 #include "../ota/ota.h"
 #include "../media/media_player.h"
 #include "../sys/app_sys.h"
@@ -24,7 +25,6 @@
 
 /* Sets the codec's hardware gain register (0~100) -- see app_key_msg.c for
  * why this needs to move in lockstep with smtaudio_vol_*. */
-extern int volume2db2regval(int val);
 
 #define TAG "MQTT"
 
@@ -249,7 +249,7 @@ static void mqtt_incoming_data_cb(void *arg, const u8_t *data, u16_t len, u8_t f
         break;
     case MQTT_CMD_TOPIC_VOLUME:
         smtaudio_vol_set(atoi(payload));
-        volume2db2regval(smtaudio_vol_get());
+        sound_profile_set_volume(smtaudio_vol_get());
         auto_volume_notify_manual_change();
         mqtt_publish_volume_state();
         media_player_notify_volume();

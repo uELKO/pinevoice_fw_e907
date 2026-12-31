@@ -19,6 +19,7 @@
 #include "../mqtt/mqtt_client.h"
 #include "../player/app_player.h"
 #include "../player/auto_volume.h"
+#include "../player/sound_profile.h"
 #include <wyoming/satellite.h>
 #include <yoc/mic.h>
 #include "../wyoming/wyoming.h"
@@ -51,7 +52,6 @@ __attribute__(( weak )) int smartspeak_key_key_msg_factory_pressed(void)
  * changes what you hear -- smtaudio_vol_* only affects local aui_player
  * (.opus prompt) playback. Both need to move together for a single "volume"
  * concept. */
-extern int volume2db2regval(int val);
 
 static void key_msg_proc_task(void *arg)
 {
@@ -69,7 +69,7 @@ static void key_msg_proc_task(void *arg)
         switch (keymsg_id) {          
             case KEY_MSG_VOL_UP:
                 smtaudio_vol_up(10);
-                volume2db2regval(smtaudio_vol_get());
+                sound_profile_set_volume(smtaudio_vol_get());
                 auto_volume_notify_manual_change();
                 mqtt_client_notify_volume_changed();
                 media_player_notify_volume();
@@ -80,7 +80,7 @@ static void key_msg_proc_task(void *arg)
 
             case KEY_MSG_VOL_DOWN:
                 smtaudio_vol_down(10);
-                volume2db2regval(smtaudio_vol_get());
+                sound_profile_set_volume(smtaudio_vol_get());
                 auto_volume_notify_manual_change();
                 mqtt_client_notify_volume_changed();
                 media_player_notify_volume();

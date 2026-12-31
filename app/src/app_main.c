@@ -29,14 +29,14 @@
 #define TAG "main"
 
 extern void thirdparty_app_init(void);
-extern int volume2db2regval(int val);
+#include "player/sound_profile.h"
 extern void cxx_system_init(void);
 
 int smartspeaker_main(int argc, char *argv[])
 {
 
 #if defined(CONDIF_APP_AMAZON_ENABLE) && (CONDIF_APP_AMAZON_ENABLE == 1)
-    volume2db2regval(60);
+    sound_profile_set_volume(60);
 #endif
 
     cxx_system_init();
@@ -118,7 +118,7 @@ int smartspeaker_main(int argc, char *argv[])
      * silently overriding whatever the user had last set. */
     int boot_vol = SMART_AUDIO_DEFAULT_VOLUME;
     aos_kv_getint(VOLUME_SAVE_KV_NAME, &boot_vol);
-    volume2db2regval(boot_vol);
+    sound_profile_set_volume(boot_vol);
 
     return 0;
 }

@@ -11,6 +11,7 @@
 #include <esphome_api/esphome_proto.h>
 
 #include "../player/auto_volume.h"
+#include "../player/sound_profile.h"
 #include "../mqtt/mqtt_client.h"
 #include "../timers/timers.h"
 #include "../wyoming/wyoming.h"
@@ -22,8 +23,6 @@
 #define RESUME_DELAY_MS 700
 #define VOLUME_STEP     10
 #define URL_MAX_LEN     1024
-
-extern int volume2db2regval(int val);
 
 typedef enum { DEV_STOPPED, DEV_PLAYING, DEV_HELD } dev_state_t;
 
@@ -75,6 +74,7 @@ static void stop_locked(void)
     if (s_dev != DEV_STOPPED) {
         player_stop(s_player);
         s_dev = DEV_STOPPED;
+        sound_profile_set_music(false);
     }
     s_ended = 0;
 }
@@ -86,6 +86,7 @@ static void pause_locked(void)
     }
     if (player_pause(s_player) == 0) {
         s_dev = DEV_HELD;
+        sound_profile_set_music(false);
     } else {
         // Still connecting: start over later instead of talking over it.
         LOGW(TAG, "pause failed, will restart the stream");
@@ -118,7 +119,7 @@ static void set_volume(int vol)
 {
     vol = vol < 0 ? 0 : vol > 100 ? 100 : vol;
     smtaudio_vol_set(vol);
-    volume2db2regval(vol);
+    sound_profile_set_volume(vol);
     s_muted = false;
     auto_volume_notify_manual_change();
     mqtt_client_notify_volume_changed();
@@ -128,7 +129,7 @@ static void set_mute(bool mute)
 {
     s_volume_changed = false; // an older change must not undo this
     s_muted = mute;
-    volume2db2regval(mute ? 0 : saved_volume());
+    sound_profile_set_volume(mute ? 0 : saved_volume());
 }
 
 void media_player_notify_volume(void)
@@ -239,6 +240,7 @@ static void media_task(void *arg)
                 s_start_pending = false;
                 LOGI(TAG, "playing %s", s_url);
                 s_dev = DEV_PLAYING;
+                sound_profile_set_music(true);
                 if (player_play(s_player, s_url, 0) != 0) {
                     LOGE(TAG, "could not start");
                     s_ended = PLAYER_EVENT_ERROR;
@@ -247,6 +249,7 @@ static void media_task(void *arg)
                 }
             } else if (s_dev == DEV_HELD) {
                 s_dev = DEV_PLAYING;
+                sound_profile_set_music(true);
                 if (player_resume(s_player) != 0) {
                     LOGE(TAG, "could not resume");
                     s_ended = PLAYER_EVENT_ERROR;
