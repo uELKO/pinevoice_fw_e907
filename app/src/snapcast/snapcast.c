@@ -151,8 +151,59 @@ static int64_t to_server_us(int64_t us)
 
 /* ---- audio ---- */
 
+// The media player's closed library has a loudness curve of its own (+3 dB at
+// 180 Hz, up to +10 dB above 5 kHz), and the equalizer in sound_profile.c was
+// tuned by ear on top of it. This is that curve, measured with the UMIK-1, so
+// that music sounds the same both ways. b0, b1, b2, a1, a2 at 48 kHz.
+static const float CURVE[][5] = {
+    { 1.0311034f, -2.0341265f, 1.0035313f, -1.9803080f, 0.9808028f },
+    { 1.5853981f, -1.6297145f, 0.3777286f, -0.7867614f, 0.1201735f },
+    { 1.1056718f, -1.3424354f, 0.6561283f, -1.3424354f, 0.7618001f },
+    { 0.9103388f, -0.6607034f, 0.5644351f, -0.6607034f, 0.4747739f },
+    { 1.3061509f, -0.4727662f, 0.2888572f, -0.4727662f, 0.5950081f },
+};
+#define STAGES        (int)(sizeof(CURVE) / sizeof(CURVE[0]))
+#define LIMIT_LEVEL   32000.0f
+#define LIMIT_RELEASE 0.9999f // per frame, about 0.2 s
+
+static void shape(float *x, int n, bool reset)
+{
+    static float z[STAGES][2];
+    static float env = 0;
+    if (reset) {
+        memset(z, 0, sizeof(z));
+        env = 0;
+    }
+    for (int s = 0; s < STAGES; s++) {
+        const float *c = CURVE[s];
+        float z1 = z[s][0], z2 = z[s][1];
+        for (int i = 0; i < n; i++) {
+            float in = x[i], out = c[0] * in + z1;
+            z1 = c[1] * in - c[3] * out + z2;
+            z2 = c[2] * in - c[4] * out;
+            x[i] = out;
+        }
+        z[s][0] = z1;
+        z[s][1] = z2;
+    }
+    for (int i = 0; i < n; i++) {
+        float a = x[i] < 0 ? -x[i] : x[i];
+        env = a > env ? a : env * LIMIT_RELEASE;
+        if (env > LIMIT_LEVEL) {
+            x[i] *= LIMIT_LEVEL / env;
+        }
+    }
+}
+
 static void ring_put(int64_t ts_us, const int16_t *pcm, int frames)
 {
+    static float x[PAYLOAD_MAX / 4];
+    static int64_t expected = 0;
+    for (int i = 0; i < frames; i++) {
+        x[i] = (pcm[2 * i] + pcm[2 * i + 1]) * 0.5f;
+    }
+    shape(x, frames, ts_us - expected > 100000 || ts_us - expected < -100000);
+    expected = ts_us + (int64_t)frames * 1000000 / RATE;
     int64_t at = (ts_us * (RATE / 1000) + 500) / 1000;
     aos_mutex_lock(&s_lock, AOS_WAIT_FOREVER);
     int64_t gap = at - s_end;
@@ -167,7 +218,7 @@ static void ring_put(int64_t ts_us, const int16_t *pcm, int frames)
         }
     }
     for (int i = 0; i < frames; i++) {
-        s_ring[s_end++ & (RING_FRAMES - 1)] = (int16_t)((pcm[2 * i] + pcm[2 * i + 1]) / 2);
+        s_ring[s_end++ & (RING_FRAMES - 1)] = (int16_t)x[i];
     }
     if (s_end - s_first > RING_FRAMES) {
         s_first = s_end - RING_FRAMES;
